@@ -57,11 +57,12 @@ if (!$codexHome) { $codexHome = Join-Path $env:USERPROFILE '.codex' }
 $sessions = Join-Path $codexHome 'sessions'
 $cache = @{}
 
-function Read-Metrics($file) {
+function Read-Metrics($file, [switch]$Full) {
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     $stream = [IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,$share)
     try {
-        $offset = [Math]::Max(0, $stream.Length - 8388608)
+        $offset = 0L
+        if (!$Full) { $offset = [Math]::Max(0, $stream.Length - 8388608) }
         [void]$stream.Seek($offset,[IO.SeekOrigin]::Begin)
         $reader = [IO.StreamReader]::new($stream)
         if ($offset) { [void]$reader.ReadLine() }
@@ -69,6 +70,7 @@ function Read-Metrics($file) {
         if (!$offset) { $total = 0L }
         $active = $null
         $round = $null
+        $rounds = [Collections.Generic.List[object]]::new()
         $quota = $null
         while (!$reader.EndOfStream) {
             $line = $reader.ReadLine()
@@ -87,11 +89,18 @@ function Read-Metrics($file) {
                 }
                 'token_count' {
                     $limits = $p.rate_limits
-                    if ($limits.limit_id -eq 'codex' -or !$limits.limit_id) {
+                    if ($limits -and (!$limits.limit_id -or $limits.limit_id -eq 'codex')) {
+                        $windows = @{}
                         foreach ($window in @($limits.primary, $limits.secondary)) {
-                            if ($window.window_minutes -eq 300 -and $null -ne $window.used_percent) {
-                                $quota = @{ Time=$time; Used=[double]$window.used_percent; Reset=$window.resets_at }
+                            if ($window.window_minutes -in @(300,10080) -and $null -ne $window.used_percent) {
+                                $windows[[int]$window.window_minutes] = @{
+                                    Used=[double]$window.used_percent; Reset=$window.resets_at
+                                }
                             }
+                        }
+                        # Keep both windows in the same snapshot so old plans cannot leak into new ones.
+                        if ($windows.Count -or $limits.plan_type) {
+                            $quota = @{ Time=$time; Windows=$windows }
                         }
                     }
                     $usage = $p.info.total_token_usage
@@ -110,7 +119,9 @@ function Read-Metrics($file) {
                 'task_complete' {
                     if ($null -ne $active -and $active.Id -eq $p.turn_id) {
                         if ($active.Seen) {
-                            $round = @{ Time=$time; Input=$active.Input; Cached=$active.Cached; Output=$active.Output }
+                            $round = @{ Id=$active.Id; Time=$time; Input=$active.Input; Cached=$active.Cached; Output=$active.Output }
+                            if (!$round.Id) { $round.Id = "$($file.Name):$($time.ToString('o'))" }
+                            $rounds.Add($round)
                         }
                         $active = $null
                     }
@@ -120,8 +131,101 @@ function Read-Metrics($file) {
                 }
             }
         }
-        return @{ Round=$round; Quota=$quota }
+        return @{ Round=$round; Quota=$quota; Rounds=$rounds }
     } finally { $stream.Dispose() }
+}
+
+$historyPath = Join-Path $env:LOCALAPPDATA 'DragonDesktopPet/token-history.json'
+$history = @{}
+$historyFiles = @{}
+$historyState = @{ Dirty=$false; Version=0; Notice=''; Worker=$null; Pending=$null }
+if (Test-Path -LiteralPath $historyPath) {
+    try {
+        $saved = Get-Content -LiteralPath $historyPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($row in $saved.Records) { $history[$row.Id] = $row }
+        foreach ($file in $saved.Files) { $historyFiles[$file.Name] = $file.Stamp }
+    } catch {
+        $historyState.Notice = '无法读取原历史文件。'
+        $historyState.ReadError = $true
+    }
+}
+
+function Add-TokenHistory($round) {
+    if (!$round.Id -or $history.ContainsKey($round.Id)) { return }
+    $history[$round.Id] = [pscustomobject]@{
+        Id = $round.Id
+        Time = ([datetimeoffset]$round.Time).ToUniversalTime().ToString('o')
+        Input = [long]$round.Input
+        Cached = [long]$round.Cached
+        Output = [long]$round.Output
+    }
+    $historyState.Version++
+    $historyState.Dirty = $true
+}
+
+function Save-TokenHistory {
+    if (!$historyState.Dirty -or $historyState.ReadError) { return }
+    $temp = "$historyPath.$PID.tmp"
+    try {
+        New-Item -ItemType Directory -Path (Split-Path $historyPath) -Force | Out-Null
+        $files = foreach ($name in $historyFiles.Keys) { @{ Name=$name; Stamp=$historyFiles[$name] } }
+        $snapshot = @{ Records=@($history.Values); Files=@($files) }
+        [IO.File]::WriteAllText($temp,($snapshot | ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($historyPath)) {
+            [IO.File]::Replace($temp,$historyPath,[NullString]::Value)
+        } else {
+            [IO.File]::Move($temp,$historyPath)
+        }
+        $historyState.Dirty = $false
+    } catch {
+        $historyState.Notice = '历史写入失败，将在下一次刷新时重试。'
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
+function Start-TokenHistoryImport {
+    if (!$historyState.ReadError) { $historyState.Notice = '正在补录本机已有日志…' }
+    $known = $historyFiles.Clone()
+    $worker = [PowerShell]::Create()
+    $reader = (Get-Command Read-Metrics -CommandType Function).Definition
+    [void]$worker.AddScript({
+        param([string]$parser, [string[]]$roots, $known)
+        Set-Item Function:Read-Metrics ([scriptblock]::Create($parser))
+        foreach ($root in $roots) {
+            foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue)) {
+                $stamp = "$($file.Length):$($file.LastWriteTimeUtc.Ticks)"
+                $key = $file.Name
+                if ($known[$key] -eq $stamp) { continue }
+                try {
+                    $parsed = Read-Metrics $file -Full
+                    $current = Get-Item -LiteralPath $file.FullName
+                    if ("$($current.Length):$($current.LastWriteTimeUtc.Ticks)" -ne $stamp) { continue }
+                    [pscustomobject]@{ Name=$key; Stamp=$stamp; Rounds=$parsed.Rounds }
+                } catch {}
+            }
+        }
+    }).AddArgument($reader).AddArgument(@($sessions,(Join-Path $codexHome 'archived_sessions'))).AddArgument($known)
+    $historyState.Worker = $worker
+    $historyState.Pending = $worker.BeginInvoke()
+}
+
+function Complete-TokenHistoryImport {
+    if (!$historyState.Pending -or !$historyState.Pending.IsCompleted) { return }
+    try {
+        foreach ($item in $historyState.Worker.EndInvoke($historyState.Pending)) {
+            foreach ($round in $item.Rounds) { Add-TokenHistory $round }
+            $historyFiles[$item.Name] = $item.Stamp
+            $historyState.Dirty = $true
+        }
+        if (!$historyState.ReadError) { $historyState.Notice = '' }
+    } catch {
+        $historyState.Notice = '部分旧日志未能补录。'
+    } finally {
+        $historyState.Worker.Dispose()
+        $historyState.Worker = $null
+        $historyState.Pending = $null
+    }
 }
 
 function Get-Metrics {
@@ -136,7 +240,11 @@ function Get-Metrics {
         $stamp = "$($file.Length):$($file.LastWriteTimeUtc.Ticks)"
         if (!$cache.ContainsKey($key) -or $cache[$key].Stamp -ne $stamp) {
             try {
-                $cache[$key] = @{ Stamp=$stamp; Metrics=(Read-Metrics $file) }
+                $metrics = Read-Metrics $file
+                $cache[$key] = @{ Stamp=$stamp; Metrics=$metrics }
+                if (!$Check -and !$PreviewPath) {
+                    foreach ($entry in $metrics.Rounds) { Add-TokenHistory $entry }
+                }
             } catch { continue }
         }
         $metrics = $cache[$key].Metrics
@@ -146,7 +254,7 @@ function Get-Metrics {
     foreach ($key in @($cache.Keys)) {
         if (!$seen.ContainsKey($key)) { $cache.Remove($key) }
     }
-    return @{ Round=$round; Quota=$quota }
+    return @{ Round=$round; Quota=$quota; Rounds=$rounds }
 }
 
 [Windows.Media.RenderOptions]::ProcessRenderMode = [Windows.Interop.RenderMode]::SoftwareOnly
@@ -173,16 +281,27 @@ function Get-Metrics {
     <Canvas Name="Bubble" Width="365" Height="156" Canvas.Left="57" Canvas.Top="39">
       <Canvas.RenderTransform><ScaleTransform ScaleX="0.75" ScaleY="0.75"/></Canvas.RenderTransform>
       <Image Name="Cloud" Width="365" Height="156" Stretch="Fill"/>
-    <StackPanel Name="BubbleText" Width="272" Canvas.Left="46" Canvas.Top="29" IsHitTestVisible="False"
+    <StackPanel Name="BubbleText" Width="272" Canvas.Left="46" Canvas.Top="23" IsHitTestVisible="False"
                 TextBlock.FontFamily="Microsoft YaHei UI" TextBlock.TextAlignment="Center">
-      <TextBlock Name="Total" FontSize="16" FontWeight="SemiBold" Foreground="#281D35"/>
-      <TextBlock Name="Detail" FontSize="11" Margin="0,2,0,0" Foreground="#53465F"/>
-      <TextBlock Name="Quota" FontSize="13" FontWeight="SemiBold" Margin="0,5,0,0" Foreground="#473158"/>
-      <ProgressBar Name="Meter" Width="130" Height="4" Maximum="100" Margin="0,4,0,0"
-                   Background="#EBE3F6" Foreground="#8865B8" BorderThickness="0"/>
-      <TextBlock Name="Reset" FontSize="10" Margin="0,3,0,0" Foreground="#53465F"/>
+      <Viewbox Width="228" Height="19" StretchDirection="DownOnly" HorizontalAlignment="Center">
+        <TextBlock Name="Total" FontSize="15" FontWeight="SemiBold" Foreground="#281D35"/>
+      </Viewbox>
+      <Viewbox Width="244" Height="14" Margin="0,2,0,0" StretchDirection="DownOnly" HorizontalAlignment="Center">
+        <TextBlock Name="Detail" FontSize="11" Foreground="#53465F"/>
+      </Viewbox>
+      <StackPanel Name="FiveHourQuota" Margin="0,3,0,0">
+        <TextBlock Name="FiveHourLabel" FontSize="11" FontWeight="SemiBold" Foreground="#473158"/>
+        <ProgressBar Name="FiveHourMeter" Width="122" Height="3" Maximum="100" Margin="0,2,0,0"
+                     Background="#EBE3F6" Foreground="#8865B8" BorderThickness="0"/>
+      </StackPanel>
+      <StackPanel Name="WeeklyQuota" Margin="0,3,0,0">
+        <TextBlock Name="WeeklyLabel" FontSize="11" FontWeight="SemiBold" Foreground="#473158"/>
+        <ProgressBar Name="WeeklyMeter" Width="122" Height="3" Maximum="100" Margin="0,2,0,0"
+                     Background="#EBE3F6" Foreground="#7654A7" BorderThickness="0"/>
+      </StackPanel>
+      <TextBlock Name="QuotaReadout" FontSize="9" Margin="0,2,0,0" Foreground="#53465F"/>
     </StackPanel>
-    <StackPanel Name="BubbleMenu" Width="272" Canvas.Left="46" Canvas.Top="22" Visibility="Collapsed"
+    <StackPanel Name="BubbleMenu" Width="250" Canvas.Left="57" Canvas.Top="20" Visibility="Collapsed"
                 Background="Transparent" TextBlock.FontFamily="Microsoft YaHei UI">
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
         <TextBlock Text="桌宠大小" FontSize="11" FontWeight="SemiBold" Foreground="#473158" Margin="0,0,16,0"/>
@@ -195,13 +314,16 @@ function Get-Metrics {
         <TextBlock Name="ZoomValue" Width="40" VerticalAlignment="Center" Margin="6,0,0,0"
                    FontSize="11" FontWeight="Bold" Foreground="#473158"/>
       </StackPanel>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,1,0,1">
+        <Button Name="TokenHistory" Content="Token 历史" Width="74" Height="19" Style="{StaticResource BubbleButton}"/>
+        <Button Name="RefreshUsage" Content="刷新" Width="74" Height="19" Style="{StaticResource BubbleButton}"/>
+        <Button Name="OpenUsage" Content="用量设置" Width="74" Height="19" Style="{StaticResource BubbleButton}"/>
+      </StackPanel>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-        <Button Name="RefreshUsage" Content="刷新" Style="{StaticResource BubbleButton}"/>
-        <Button Name="OpenUsage" Content="用量设置" Style="{StaticResource BubbleButton}"/>
-        <Button Name="CloseMenu" Content="返回" Style="{StaticResource BubbleButton}"/>
-        <Button Name="SleepNow" Content="立即睡觉" Style="{StaticResource BubbleButton}"/>
-        <Button Name="HidePet" Content="隐藏" Style="{StaticResource BubbleButton}"/>
-        <Button Name="ClosePet" Content="退出" Style="{StaticResource BubbleButton}"/>
+        <Button Name="SleepNow" Content="立即睡觉" Width="58" Height="19" Style="{StaticResource BubbleButton}"/>
+        <Button Name="HidePet" Content="隐藏" Width="58" Height="19" Style="{StaticResource BubbleButton}"/>
+        <Button Name="ClosePet" Content="退出" Width="58" Height="19" Style="{StaticResource BubbleButton}"/>
+        <Button Name="CloseMenu" Content="返回" Width="58" Height="19" Style="{StaticResource BubbleButton}"/>
       </StackPanel>
     </StackPanel>
     </Canvas>
@@ -228,6 +350,13 @@ $sleepingPose = $window.FindName('SleepingPose')
 $sleepingPose.Source = Import-Cutout 'sleep-reference.png' @(0.039,0.095,0.895,0.794)
 $heldPose = $window.FindName('HeldPose')
 $heldPose.Source = Import-Cutout 'held-reference.png' @(0.187,0.084,0.559,0.897)
+# Match the collar point inside Image's uniform bitmap layout, including any letterboxing.
+$fit = [Math]::Min($heldPose.Width/$heldPose.Source.PixelWidth,$heldPose.Height/$heldPose.Source.PixelHeight)
+$heldWidth = $heldPose.Source.PixelWidth*$fit
+$heldHeight = $heldPose.Source.PixelHeight*$fit
+$heldGrip = [Windows.Point]::new(($heldPose.Width-$heldWidth)/2 + 0.622*$heldWidth,
+    ($heldPose.Height-$heldHeight)/2 + 0.035*$heldHeight)
+$heldPose.RenderTransformOrigin = [Windows.Point]::new($heldGrip.X/$heldPose.Width,$heldGrip.Y/$heldPose.Height)
 $upperGrip = $window.FindName('UpperGrip')
 $lowerGrip = $window.FindName('LowerGrip')
 $cloud = $window.FindName('Cloud')
@@ -244,9 +373,13 @@ $pet.WingFrame = $front
 $cloud.Source = Import-Cutout 'bubble-reference.png' @(0.012,0.12,0.98,0.83)
 $totalLabel = $window.FindName('Total')
 $detail = $window.FindName('Detail')
-$quotaLabel = $window.FindName('Quota')
-$meter = $window.FindName('Meter')
-$reset = $window.FindName('Reset')
+$fiveHourQuota = $window.FindName('FiveHourQuota')
+$fiveHourLabel = $window.FindName('FiveHourLabel')
+$fiveHourMeter = $window.FindName('FiveHourMeter')
+$weeklyQuota = $window.FindName('WeeklyQuota')
+$weeklyLabel = $window.FindName('WeeklyLabel')
+$weeklyMeter = $window.FindName('WeeklyMeter')
+$quotaReadout = $window.FindName('QuotaReadout')
 
 function Start-PetAnimation($target, $property, [double]$from, [double]$to) {
     $motion = [Windows.Media.Animation.DoubleAnimation]::new(
@@ -650,6 +783,14 @@ function Move-Pet($placement, $area, [double]$dragonLeft, [double]$bottom, [stri
     if ([Math]::Abs($top - $placement.Y) -ge 1) { $window.Top += ($top - $placement.Y) / $placement.DY }
 }
 
+function Get-HeldPosition($placement, $cursor) {
+    $contact = $heldPose.PointToScreen($heldGrip)
+    return @{
+        X = $placement.X + $cursor.X - $contact.X
+        Y = $placement.Y + $cursor.Y - $contact.Y
+    }
+}
+
 function Get-DragDockSide($drag, $cursor, $area, [double]$left, [double]$unit) {
     if ($drag.DockSide -ne 'Free') {
         $direction = 1
@@ -714,6 +855,24 @@ function Set-BubbleMenu([bool]$open) {
     Update-BubbleVisibility
 }
 
+function Update-QuotaRow($quota, [string]$name, $row, $label, $progress) {
+    $row.Visibility = 'Collapsed'
+    $label.Text = ''
+    if (!$quota) { return }
+    $row.Visibility = 'Visible'
+    $progress.Visibility = 'Collapsed'
+    $resetTime = $null
+    if ($quota.Reset) { $resetTime = [datetimeoffset]::FromUnixTimeSeconds($quota.Reset).ToLocalTime() }
+    if ($resetTime -and $resetTime -le [datetimeoffset]::Now) {
+        $label.Text = "$name · 等待新读数"
+        return
+    }
+    $progress.Visibility = 'Visible'
+    $progress.Value = [Math]::Min(100.0,[Math]::Max(0.0,100-$quota.Used))
+    $label.Text = '{0}剩余 {1:0.#}%' -f $name,$progress.Value
+    if ($resetTime) { $label.Text += ' · {0:MM-dd HH:mm} 重置' -f $resetTime }
+}
+
 function Update-Bubble {
     $data = Get-Metrics
     if ($data.Round) {
@@ -724,23 +883,18 @@ function Update-Bubble {
         $totalLabel.Text = '等待 Codex 完成一轮'
         $detail.Text = '普通 ChatGPT 逐轮用量不可读'
     }
-    $meter.Visibility = 'Collapsed'
-    $reset.Text = ''
-    if (!$data.Quota) {
-        $quotaLabel.Text = '五小时额度 · 暂无数据'
-    } elseif ($data.Quota.Reset -and [datetimeoffset]::FromUnixTimeSeconds($data.Quota.Reset) -le [datetimeoffset]::Now) {
-        $quotaLabel.Text = '五小时额度 · 等待新快照'
-    } else {
-        $q = $data.Quota
-        $meter.Visibility = 'Visible'
-        $meter.Value = [Math]::Min(100,[Math]::Max(0,100-$q.Used))
-        $quotaLabel.Text = '五小时剩余 {0:0.#}%' -f $meter.Value
-        if ($q.Reset) {
-            $reset.Text = '{0:MM-dd HH:mm} 重置 · {1:HH:mm} 读数' -f
-                [datetimeoffset]::FromUnixTimeSeconds($q.Reset).ToLocalTime(),
-                $q.Time.ToLocalTime()
+    $fiveHours = $null
+    $weekly = $null
+    $quotaReadout.Text = '暂无额度读数'
+    if ($data.Quota) {
+        $fiveHours = $data.Quota.Windows[300]
+        $weekly = $data.Quota.Windows[10080]
+        if ($fiveHours -or $weekly) {
+            $quotaReadout.Text = '额度读数 {0:MM-dd HH:mm}' -f $data.Quota.Time.ToLocalTime()
         }
     }
+    Update-QuotaRow $fiveHours '五小时' $fiveHourQuota $fiveHourLabel $fiveHourMeter
+    Update-QuotaRow $weekly '周额度' $weeklyQuota $weeklyLabel $weeklyMeter
 }
 $zoomSlider.Add_ValueChanged({
     $zoomValue.Text = '{0:0}%' -f $zoomSlider.Value
@@ -782,7 +936,7 @@ if ($PreviewPath) {
     try { $encoder.Save($imageFile) } finally { $imageFile.Dispose() }
 }
 if ($Check -or $PreviewPath) {
-    Write-Output $totalLabel.Text, $detail.Text, $quotaLabel.Text, $reset.Text
+    Write-Output $totalLabel.Text, $detail.Text, $fiveHourLabel.Text, $weeklyLabel.Text, $quotaReadout.Text
     return
 }
 
@@ -816,6 +970,65 @@ $window.FindName('PreventSleep').Add_Checked({
 })
 $window.FindName('PreventSleep').Add_Unchecked({
     $pet.PreventSleep = $false
+    Touch-Pet
+})
+function Show-TokenHistory {
+    [xml]$markup = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Title="Token 历史" Width="650" Height="440" MinWidth="520" MinHeight="300"
+        WindowStartupLocation="CenterOwner" FontFamily="Microsoft YaHei UI" Background="#FBF7FE">
+  <DockPanel Margin="16">
+    <TextBlock Name="Summary" DockPanel.Dock="Top" Margin="0,0,0,12" TextWrapping="Wrap"
+               FontSize="13" Foreground="#4D3564"/>
+    <DataGrid Name="HistoryGrid" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
+              HeadersVisibility="Column" EnableRowVirtualization="True" Background="White"
+              BorderBrush="#DCD1EA" AlternatingRowBackground="#FAF6FD">
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="完成时间（本地）" Binding="{Binding Time}" Width="1.8*"/>
+        <DataGridTextColumn Header="总 Token" Binding="{Binding Total, StringFormat=N0}" Width="*"/>
+        <DataGridTextColumn Header="输入" Binding="{Binding Input, StringFormat=N0}" Width="*"/>
+        <DataGridTextColumn Header="缓存输入" Binding="{Binding Cached, StringFormat=N0}" Width="*"/>
+        <DataGridTextColumn Header="输出" Binding="{Binding Output, StringFormat=N0}" Width="*"/>
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</Window>
+"@
+    $dialog = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($markup))
+    $dialog.Owner = $window
+    $summary = $dialog.FindName('Summary')
+    $grid = $dialog.FindName('HistoryGrid')
+    $display = @{ Version=-1 }
+    $records = $history
+    $recordState = $historyState
+    $refresh = {
+        $summary.Text = ('已记录 {0:N0} 轮' -f $records.Count)
+        if ($recordState.Notice) { $summary.Text += ' · ' + $recordState.Notice }
+        if ($display.Version -eq $recordState.Version) { return }
+        $display.Version = $recordState.Version
+        $grid.ItemsSource = @(
+            $records.Values | Sort-Object Time -Descending | ForEach-Object {
+                [pscustomobject]@{
+                    Time = ([datetimeoffset]$_.Time).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                    Total = [long]$_.Input + [long]$_.Output
+                    Input = [long]$_.Input
+                    Cached = [long]$_.Cached
+                    Output = [long]$_.Output
+                }
+            }
+        )
+    }.GetNewClosure()
+    & $refresh
+    $watch = [Windows.Threading.DispatcherTimer]::new()
+    $watch.Interval = [timespan]::FromSeconds(1)
+    $watch.Add_Tick($refresh)
+    $watch.Start()
+    try { [void]$dialog.ShowDialog() } finally { $watch.Stop() }
+}
+
+$window.FindName('TokenHistory').Add_Click({
+    Set-BubbleMenu $false
+    Show-TokenHistory
     Touch-Pet
 })
 $window.FindName('SleepNow').Add_Click({
@@ -857,15 +1070,11 @@ $window.Add_MouseLeftButtonDown({
     $position = Get-Placement
     $cursor = [Windows.Forms.Cursor]::Position
     $area = [Windows.Forms.Screen]::FromPoint($cursor).WorkingArea
-    $scale = $pet.Zoom / 100.0
-    $left = $position.X + [Windows.Controls.Canvas]::GetLeft($dragon)*$scale*$position.DX
-    if ($pet.Side -eq 'Right') { $left = $area.Right - 166*$scale*$position.DX }
-    if ($pet.Side -eq 'Left') { $left = $area.Left }
     $edge = $cursor.X
     if ($pet.Side -eq 'Left') { $edge = -$cursor.X }
     $pet.Drag = @{
-        Cursor=$cursor; LastCursor=$cursor; X=$left
-        Bottom=$position.Y+$window.Height*$position.DY; Moved=$false; TapStanding=$tapStanding
+        Cursor=$cursor; LastCursor=$cursor
+        Moved=$false; TapStanding=$tapStanding
         DockSide=$pet.Side; DockArea=$area; DockExtreme=$edge
     }
     [void]$window.CaptureMouse()
@@ -886,23 +1095,25 @@ $window.Add_MouseMove({
 
     $position = Get-Placement
     $area = [Windows.Forms.Screen]::FromPoint($cursor).WorkingArea
-    $left = $drag.X + $dx
     $unit = ($pet.Zoom/100.0)*$position.DX
     $oldSide = $drag.DockSide
+    $anchored = Get-HeldPosition $position $cursor
+    $left = $anchored.X + [Windows.Controls.Canvas]::GetLeft($dragon)*$unit
+    if ($pet.Side -ne 'Free') { $left = $cursor.X - $heldGrip.X*$unit }
     $side = Get-DragDockSide $drag $cursor $area $left $unit
-    if ($side -ne 'Free') {
-        $area = $drag.DockArea
-    } elseif ($oldSide -ne 'Free') {
-        $left = $area.Left + 35*$unit
-        if ($oldSide -eq 'Right') { $left = $area.Right - (166+35)*$unit }
-        if ($cursor.X -gt $area.Left + 35*$unit -and $cursor.X -lt $area.Right - 35*$unit) {
-            $left = [Math]::Max($area.Left + 35*$unit,[Math]::Min($area.Right-(166+35)*$unit,$drag.X+$dx))
-        }
-        $drag.X = $left - $dx
-    }
     $pet.LastTouch = [datetime]::UtcNow
-    Move-Pet $position $area $left ($drag.Bottom+$dy) $side
-    if ($side -eq 'Free' -and [Windows.SystemParameters]::ClientAreaAnimation) { Update-HeldPose $cursor.X }
+    if ($side -ne 'Free') {
+        Move-Pet $position $drag.DockArea $left ($anchored.Y+$window.Height*$position.DY) $side
+        return
+    }
+    if ($oldSide -ne 'Free') {
+        Set-PetLayout 'Free' ($oldSide -eq 'Right')
+        $window.UpdateLayout()
+        $anchored = Get-HeldPosition $position $cursor
+    }
+    if ([Math]::Abs($anchored.X-$position.X) -ge 1) { $window.Left += ($anchored.X-$position.X)/$position.DX }
+    if ([Math]::Abs($anchored.Y-$position.Y) -ge 1) { $window.Top += ($anchored.Y-$position.Y)/$position.DY }
+    Update-HeldPose $cursor.X
 })
 $window.Add_MouseLeftButtonUp({
     if (!$pet.Drag -or !$window.IsMouseCaptured) { return }
@@ -913,14 +1124,13 @@ $window.Add_MouseLeftButtonUp({
 $window.Add_LostMouseCapture({
     if (!$pet.Drag -or $_.OriginalSource -ne $window) { return }
     $moved = $pet.Drag.Moved
+    $dropPoint = $pet.Drag.LastCursor
     $pet.Drag = $null
     if ($moved -and $pet.Side -eq 'Free') {
         $position = Get-Placement
         $unit = ($pet.Zoom/100.0)*$position.DX
         $dragonLeft = $position.X + [Windows.Controls.Canvas]::GetLeft($dragon)*$unit
-        $center = [Drawing.Point]::new([int]($dragonLeft+$dragon.Width*$unit/2),
-            [int]($position.Y+$window.Height*$position.DY/2))
-        $area = [Windows.Forms.Screen]::FromPoint($center).WorkingArea
+        $area = [Windows.Forms.Screen]::FromPoint($dropPoint).WorkingArea
         Move-Pet $position $area $dragonLeft ($position.Y+$window.Height*$position.DY) 'Free'
     }
     End-HeldPose
@@ -938,7 +1148,9 @@ Set-PetLayout 'Free' $true
 $timer = [Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [timespan]::FromSeconds(5)
 $timer.Add_Tick({
+    Complete-TokenHistoryImport
     Update-Bubble
+    Save-TokenHistory
     if (!$pet.Idle -and !$pet.Drag -and !$pet.MenuOpen -and !$pet.PreventSleep -and $pet.Side -eq 'Free' -and
         ([datetime]::UtcNow-$pet.LastTouch).TotalMinutes -ge 2) {
         Enter-PetSleep
@@ -970,6 +1182,8 @@ $window.Add_Closed({
     $timer.Stop()
     $blinkTimer.Stop()
     $wingTimer.Stop()
+    Complete-TokenHistoryImport
+    Save-TokenHistory
     $tray.Visible = $false
     $tray.Dispose()
     $trayMenu.Dispose()
@@ -977,6 +1191,7 @@ $window.Add_Closed({
     $app.Shutdown()
 })
 $timer.Start()
+Start-TokenHistoryImport
 [void]$app.Run($window)
 
 
