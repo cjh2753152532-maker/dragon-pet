@@ -366,7 +366,7 @@ $bubbleMenu = $window.FindName('BubbleMenu')
 $zoomSlider = $window.FindName('ZoomSlider')
 $zoomValue = $window.FindName('ZoomValue')
 $peek = Import-Cutout 'peek-reference.png' @(0.211,0,0.571,1) -GreenScreen
-$pet = @{ Zoom=100; Side='Free'; BubbleLeft=$false; Drag=$null; MenuOpen=$false; Idle=$false; Held=$false; LastTouch=[datetime]::UtcNow; LagClock=[datetime]::MinValue; LastMouseX=0; AdjustingZoom=$false; PreventSleep=$false; WingFrame=$null }
+$pet = @{ Zoom=100; Side='Free'; BubbleLeft=$false; Drag=$null; MenuOpen=$false; Idle=$false; Held=$false; LastTouch=[datetime]::UtcNow; LagClock=[datetime]::MinValue; LastMouseX=0; AdjustingZoom=$false; PreventSleep=$false; WingFrame=$null; PoseChanged=[datetime]::UtcNow }
 $dragon.Source = Import-Cutout 'dragon-front-v2.png' @(0.024,0.050,0.356,0.855)
 $front = $dragon.Source
 $pet.WingFrame = $front
@@ -524,17 +524,37 @@ $wingBase = Read-WingLayer 'standing-hair-base.png'
 $leftWing = Read-WingLayer 'standing-wing-left.png'
 $rightWing = Read-WingLayer 'standing-wing-right.png'
 
-function New-WingFrame([double]$angle) {
+function Read-PoseFrames([string]$name, [int]$count) {
+    $atlas = Read-WingLayer $name
+    $width = [int]($atlas.PixelWidth / 8)
+    $height = [int]($atlas.PixelHeight / [Math]::Ceiling($count / 8.0))
+    for ($i=0; $i -lt $count; $i++) {
+        $bounds = [Windows.Int32Rect]::new(($i % 8)*$width,[Math]::Floor($i/8)*$height,$width,$height)
+        $frame = [Windows.Media.Imaging.CroppedBitmap]::new($atlas,$bounds)
+        $frame.Freeze()
+        $frame
+    }
+}
+$standingFrames = @(Read-PoseFrames 'motion-standing.png' 32)
+$heldFrames = @(Read-PoseFrames 'motion-held.png' 16)
+$sleepFrames = @(Read-PoseFrames 'motion-sleep.png' 16)
+$peekFrames = @(Read-PoseFrames 'motion-peek.png' 16)
+
+function Get-PoseFrameIndex([double]$seconds, [double]$period, [int]$count) {
+    return [int][Math]::Floor(($seconds % $period)*$count/$period)
+}
+
+function New-WingFrame([double]$angle, $bodyFrame = $wingBase, [double]$rightAngle = (-$angle)) {
     $width = $wingBase.PixelWidth
     $height = $wingBase.PixelHeight
     $bounds = [Windows.Rect]::new(0,0,$width,$height)
     $visual = [Windows.Media.DrawingVisual]::new()
     $paint = $visual.RenderOpen()
-    $paint.DrawImage($wingBase,$bounds)
+    $paint.DrawImage($bodyFrame,$bounds)
     $paint.PushTransform([Windows.Media.RotateTransform]::new($angle,0.373*$width,0.619*$height))
     $paint.DrawImage($leftWing,$bounds)
     $paint.Pop()
-    $paint.PushTransform([Windows.Media.RotateTransform]::new(-$angle,0.652*$width,0.619*$height))
+    $paint.PushTransform([Windows.Media.RotateTransform]::new($rightAngle,0.652*$width,0.619*$height))
     $paint.DrawImage($rightWing,$bounds)
     $paint.Pop()
     $paint.Close()
@@ -656,6 +676,7 @@ function Set-PetPositionInScene([double]$dragonX, [bool]$bubbleLeft) {
 
 function Set-PetLayout([string]$side, [bool]$bubbleLeft, [bool]$transition = $false) {
     $oldSide = $pet.Side
+    if ($oldSide -ne $side) { $pet.PoseChanged = [datetime]::UtcNow }
     $pet.Side = $side
     $pet.BubbleLeft = $bubbleLeft
     $scale = $pet.Zoom / 100.0
@@ -1156,32 +1177,37 @@ $timer.Add_Tick({
         Enter-PetSleep
     }
 })
-$wingFrames = @{}
-$wingClock = [Diagnostics.Stopwatch]::StartNew()
-$wingTimer = [Windows.Threading.DispatcherTimer]::new()
-$wingTimer.Interval = [timespan]::FromMilliseconds(110)
-$wingTimer.Add_Tick({
-    if (!$window.IsVisible -or $pet.Side -ne 'Free' -or $pet.Drag -or $pet.Idle -or
-        ![Windows.SystemParameters]::ClientAreaAnimation) { return }
-    $phase = [int][Math]::Round(5*[Math]::Sin($wingClock.Elapsed.TotalSeconds*2*[Math]::PI/3.4))
-    if (!$wingFrames.ContainsKey($phase)) {
-        $wingFrames[$phase] = New-WingFrame (0.72*$phase)
+$composedStandingFrames = @{}
+$motionClock = [Diagnostics.Stopwatch]::StartNew()
+$motionTimer = [Windows.Threading.DispatcherTimer]::new()
+$motionTimer.Interval = [timespan]::FromMilliseconds(72)
+$motionTimer.Add_Tick({
+    if (!$window.IsVisible -or ![Windows.SystemParameters]::ClientAreaAnimation) { return }
+    $seconds = $motionClock.Elapsed.TotalSeconds
+    if ($pet.Held) {
+        $heldPose.Source = $heldFrames[(Get-PoseFrameIndex $seconds 2.2 $heldFrames.Count)]
+    } elseif ($pet.Idle) {
+        $sleepingPose.Source = $sleepFrames[(Get-PoseFrameIndex $seconds 3.25 $sleepFrames.Count)]
+    } elseif ($pet.Side -ne 'Free') {
+        if (([datetime]::UtcNow-$pet.PoseChanged).TotalMilliseconds -ge 610) {
+            $dragon.Source = $peekFrames[(Get-PoseFrameIndex $seconds 3.9 $peekFrames.Count)]
+        }
+    } elseif (!$pet.Drag) {
+        $index = Get-PoseFrameIndex $seconds 4.1 $standingFrames.Count
+        if (!$composedStandingFrames.ContainsKey($index)) {
+            $phase = $index*2*[Math]::PI/$standingFrames.Count
+            $leftAngle = 3.6*[Math]::Sin($phase*2)
+            $rightAngle = -3.6*[Math]::Sin($phase*2+0.17)
+            $composedStandingFrames[$index] = New-WingFrame $leftAngle $standingFrames[$index] $rightAngle
+        }
+        $pet.WingFrame = $composedStandingFrames[$index]
+        $dragon.Source = $pet.WingFrame
     }
-    $pet.WingFrame = $wingFrames[$phase]
-    $dragon.Source = $pet.WingFrame
 })
-$wingTimer.Start()
-$blinkTimer = [Windows.Threading.DispatcherTimer]::new()
-$blinkTimer.Interval = [timespan]::FromSeconds(4)
-$blinkTimer.Add_Tick({
-    $blinkTimer.Interval = [timespan]::FromMilliseconds((Get-Random -Minimum 3600 -Maximum 7900))
-    Start-StandingBlink
-})
-$blinkTimer.Start()
+$motionTimer.Start()
 $window.Add_Closed({
     $timer.Stop()
-    $blinkTimer.Stop()
-    $wingTimer.Stop()
+    $motionTimer.Stop()
     Complete-TokenHistoryImport
     Save-TokenHistory
     $tray.Visible = $false

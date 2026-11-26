@@ -45,6 +45,7 @@ public final class PetService extends Service {
     private View menu;
     private WindowManager.LayoutParams petParams;
     private Bitmap base, leftWing, rightWing, sleep, held, peek, cloud;
+    private PoseMotion standingMotion, heldMotion, sleepMotion, peekMotion;
     private float density;
     private int zoom;
     private int side;
@@ -67,6 +68,10 @@ public final class PetService extends Service {
         held = bitmap("held.png");
         peek = bitmap("peek.png");
         cloud = bitmap("cloud.png");
+        standingMotion = new PoseMotion(bitmap("motion-standing.png"), 32, 4100);
+        heldMotion = new PoseMotion(bitmap("motion-held.png"), 16, 2200);
+        sleepMotion = new PoseMotion(bitmap("motion-sleep.png"), 16, 3250);
+        peekMotion = new PoseMotion(bitmap("motion-peek.png"), 16, 3900);
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -484,6 +489,28 @@ public final class PetService extends Service {
         super.onDestroy();
     }
 
+    private static final class PoseMotion {
+        private final Bitmap atlas;
+        private final int frameWidth, frameHeight, count, period;
+        private final Rect source = new Rect();
+
+        PoseMotion(Bitmap atlas, int count, int period) {
+            this.atlas = atlas;
+            this.count = count;
+            this.period = period;
+            this.frameWidth = atlas.getWidth() / 8;
+            this.frameHeight = atlas.getHeight() / ((count + 7) / 8);
+        }
+
+        void draw(Canvas canvas, RectF target, Paint paint, long time) {
+            int frame = (int)((time % period) * count / period);
+            int x = (frame % 8) * frameWidth;
+            int y = (frame / 8) * frameHeight;
+            source.set(x, y, x + frameWidth, y + frameHeight);
+            canvas.drawBitmap(atlas, source, target, paint);
+        }
+    }
+
     private final class Sprite extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF target = new RectF();
@@ -538,19 +565,22 @@ public final class PetService extends Service {
             setOnLongClickListener(v -> { toggleMenu(); return true; });
         }
 
-        private void drawPose(Canvas canvas, Bitmap pose, float height, float align) {
+        private void drawPose(Canvas canvas, Bitmap pose, float height, float align, PoseMotion motion, long time) {
             float width = height * pose.getWidth() / pose.getHeight();
             float x = (getWidth() - width) * align;
             target.set(x, getHeight() - height, x + width, getHeight());
-            canvas.drawBitmap(pose, null, target, paint);
+            if (motion == null) canvas.drawBitmap(pose, null, target, paint);
+            else motion.draw(canvas, target, paint, time);
         }
 
         @Override public void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            float age = (SystemClock.uptimeMillis() % 3600) / 3600f;
+            boolean animated = android.animation.ValueAnimator.areAnimatorsEnabled();
+            long time = animated ? SystemClock.uptimeMillis() : 0L;
+            float age = (time % 4100) / 4100f;
             if (sleeping) {
                 float h = getHeight() * (0.65f + 0.012f * (float)Math.sin(age * Math.PI * 2));
-                drawPose(canvas, sleep, h, 0.5f);
+                drawPose(canvas, sleep, h, 0.5f, animated ? sleepMotion : null, time);
             } else if (dragging) {
                 float height = getHeight() * HELD_HEIGHT;
                 float width = height * held.getWidth() / held.getHeight();
@@ -558,7 +588,7 @@ public final class PetService extends Service {
                 float anchorY = getHeight() - height + GRIP_Y * height;
                 canvas.save();
                 canvas.rotate(heldTilt, anchorX, anchorY);
-                drawPose(canvas, held, height, 0.5f);
+                drawPose(canvas, held, height, 0.5f, animated ? heldMotion : null, time);
                 canvas.restore();
                 if (Math.abs(heldTilt) > 0.15f) {
                     heldTilt *= 0.82f;
@@ -567,7 +597,7 @@ public final class PetService extends Service {
             } else if (side != 0) {
                 canvas.save();
                 if (side < 0) canvas.scale(-1, 1, getWidth() / 2f, getHeight() / 2f);
-                drawPose(canvas, peek, getHeight() * 0.82f, 1f);
+                drawPose(canvas, peek, getHeight() * 0.82f, 1f, animated ? peekMotion : null, time);
                 canvas.restore();
             } else {
                 long sinceUndock = SystemClock.uptimeMillis() - undockedAt;
@@ -582,21 +612,22 @@ public final class PetService extends Service {
                     canvas.scale(1, squash, getWidth() / 2f, getHeight());
                 }
                 float h = getHeight() * 0.94f;
-                drawPose(canvas, base, h, 0.5f);
+                drawPose(canvas, base, h, 0.5f, animated ? standingMotion : null, time);
                 RectF poseBounds = new RectF(target);
-                float angle = 3.6f * (float)Math.sin(age * Math.PI * 2);
+                float angle = 3.6f * (float)Math.sin(age * Math.PI * 4);
                 canvas.save();
                 canvas.rotate(angle, poseBounds.left + poseBounds.width() * 0.373f,
                         poseBounds.top + poseBounds.height() * 0.619f);
                 canvas.drawBitmap(leftWing, null, poseBounds, paint);
                 canvas.restore();
                 canvas.save();
-                canvas.rotate(-angle, poseBounds.left + poseBounds.width() * 0.652f,
+                float rightAngle = animated ? (float)(-3.6 * Math.sin(age * Math.PI * 4 + 0.17)) : 0;
+                canvas.rotate(rightAngle, poseBounds.left + poseBounds.width() * 0.652f,
                         poseBounds.top + poseBounds.height() * 0.619f);
                 canvas.drawBitmap(rightWing, null, poseBounds, paint);
                 canvas.restore();
             }
-            if (side == 0 && !dragging && isShown()) postInvalidateDelayed(45);
+            if (animated && isShown()) postInvalidateDelayed(65);
         }
 
         @Override public boolean onTouchEvent(android.view.MotionEvent e) {
