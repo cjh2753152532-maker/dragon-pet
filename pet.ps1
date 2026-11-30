@@ -280,7 +280,9 @@ function Get-Metrics {
   <Canvas Name="Scene" Width="331" Height="365">
     <Canvas Name="Bubble" Width="365" Height="156" Canvas.Left="57" Canvas.Top="39">
       <Canvas.RenderTransform><ScaleTransform ScaleX="0.75" ScaleY="0.75"/></Canvas.RenderTransform>
-      <Image Name="Cloud" Width="365" Height="156" Stretch="Fill"/>
+      <Image Name="Cloud" Width="365" Height="156" Stretch="Fill">
+        <Image.Clip><PathGeometry Figures="M 6,8 H 359 V 141 H 111 L 102,153 H 97 L 87,141 H 6 Z"/></Image.Clip>
+      </Image>
     <StackPanel Name="BubbleText" Width="272" Canvas.Left="46" Canvas.Top="23" IsHitTestVisible="False"
                 TextBlock.FontFamily="Microsoft YaHei UI" TextBlock.TextAlignment="Center">
       <Viewbox Width="228" Height="19" StretchDirection="DownOnly" HorizontalAlignment="Center">
@@ -370,7 +372,7 @@ $pet = @{ Zoom=100; Side='Free'; BubbleLeft=$false; Drag=$null; MenuOpen=$false;
 $dragon.Source = Import-Cutout 'dragon-front-v2.png' @(0.024,0.050,0.356,0.855)
 $front = $dragon.Source
 $pet.WingFrame = $front
-$cloud.Source = Import-Cutout 'bubble-reference.png' @(0.012,0.12,0.98,0.83)
+$cloud.Source = [Windows.Media.Imaging.BitmapImage]::new([uri](Join-Path $PSScriptRoot 'bubble-windows-lavender.png'))
 $totalLabel = $window.FindName('Total')
 $detail = $window.FindName('Detail')
 $fiveHourQuota = $window.FindName('FiveHourQuota')
