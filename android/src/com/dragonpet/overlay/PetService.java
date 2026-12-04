@@ -1,73 +1,120 @@
 package com.dragonpet.overlay;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
+import android.app.Dialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.content.res.Configuration;
 import android.graphics.*;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
 import android.view.*;
+import android.view.animation.Animation;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.TranslateAnimation;
 import android.widget.*;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class PetService extends Service {
     static final String SHOW = "com.dragonpet.overlay.SHOW";
+    static final String PREFS_NAME = "pet";
+    static final String PREF_ZOOM = "zoom";
+    static final String PREF_PREVENT_SLEEP = "preventSleep";
+    static final int MIN_ZOOM = 60;
+    static final int MAX_ZOOM = 150;
+    static final int DEFAULT_ZOOM = 100;
     private static final String EXIT = "com.dragonpet.overlay.EXIT";
     private static final String CHATGPT = "com.openai.chatgpt";
     private static final String WECHAT = "com.tencent.mm";
     private static final String ALIPAY = "com.eg.android.AlipayGphone";
     private static final String NETEASE = "com.netease.cloudmusic";
     private static final int NOTIFICATION = 1;
+    private static final int PET_WIDTH_DP = 99;
+    private static final int PET_HEIGHT_DP = 135;
     private static final float HELD_HEIGHT = 0.99f;
     private static final float GRIP_X = 0.622f;
     private static final float GRIP_Y = 0.035f;
     private static final long IDLE_TIME = 120000;
+    private static final long SINGLE_TAP_MS = 150;
     private static final long DOUBLE_TAP_MS = 300;
-    private static final long MENU_IDLE_MS = 2000;
+    private static final long DOCK_DELAY_MS = 2000;
+    private static final int PAGE_SLIDE_MS = 220;
+    private static final int MENU_OPEN_MS = 380;
+    private static final float MENU_CORNER_FRACTION = 0.043f;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable menuTimeout = this::dismissMenu;
+    private final ExecutorService appLoader = Executors.newSingleThreadExecutor(task ->
+            new Thread(() -> {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                task.run();
+            }, "Pet app catalog"));
+
+    private FavoriteAppsPage.Cache favoriteCache = new FavoriteAppsPage.Cache();
     private WindowManager windows;
     private SharedPreferences prefs;
     private Sprite sprite;
-    private View menu;
+    private Context menuContext;
+    private Dialog menu;
+    private ValueAnimator menuOpening;
     private WindowManager.LayoutParams petParams;
-    private Bitmap base, leftWing, rightWing, sleep, held, peek, cloud;
+    private Bitmap base, leftWing, rightWing, sleep, held, peek;
     private PoseMotion standingMotion, heldMotion, sleepMotion, peekMotion;
     private float density;
     private int zoom;
     private int side;
     private boolean sleeping, dragging, preventSleep;
     private long tappedAt, undockedAt;
+    private long menuOutsideDown = -1;
     private int undockDirection;
     private final Runnable fallAsleep = () -> { if (!preventSleep && !dragging && menu == null && side == 0) sleepNow(); };
+    private final SharedPreferences.OnSharedPreferenceChangeListener settingsListener = (settings, key) -> {
+        if (PREF_ZOOM.equals(key)) {
+            int value = settings.getInt(PREF_ZOOM, DEFAULT_ZOOM);
+            if (sprite == null) zoom = value;
+            else if (zoom != value) resize(value);
+        } else if (PREF_PREVENT_SLEEP.equals(key)) {
+            preventSleep = settings.getBoolean(PREF_PREVENT_SLEEP, false);
+            if (preventSleep && sleeping && sprite != null) {
+                sleeping = false;
+                sprite.invalidate();
+            }
+            resetIdle();
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
         windows = getSystemService(WindowManager.class);
         density = getResources().getDisplayMetrics().density;
-        prefs = getSharedPreferences("pet", MODE_PRIVATE);
-        zoom = prefs.getInt("zoom", 100);
-        preventSleep = prefs.getBoolean("preventSleep", false);
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        zoom = prefs.getInt(PREF_ZOOM, DEFAULT_ZOOM);
+        preventSleep = prefs.getBoolean(PREF_PREVENT_SLEEP, false);
+        prefs.registerOnSharedPreferenceChangeListener(settingsListener);
+        warmFavoriteApps();
         base = bitmap("standing-hair-base.png");
         leftWing = bitmap("standing-wing-left.png");
         rightWing = bitmap("standing-wing-right.png");
         sleep = bitmap("sleep.png");
         held = bitmap("held.png");
         peek = bitmap("peek.png");
-        cloud = bitmap("cloud.png");
         standingMotion = new PoseMotion(bitmap("motion-standing.png"), 32, 4100);
         heldMotion = new PoseMotion(bitmap("motion-held.png"), 16, 2200);
         sleepMotion = new PoseMotion(bitmap("motion-sleep.png"), 16, 3250);
@@ -144,8 +191,8 @@ public final class PetService extends Service {
     private void showPet() {
         Rect area = workArea();
         sprite = new Sprite();
-        int width = dp(132 * zoom / 100f);
-        int height = dp(180 * zoom / 100f);
+        int width = dp(PET_WIDTH_DP * zoom / 100f);
+        int height = dp(PET_HEIGHT_DP * zoom / 100f);
         int x = prefs.getInt("x", area.right - width - dp(12));
         int y = prefs.getInt("y", area.bottom - height - dp(32));
         sleeping = false;
@@ -161,6 +208,25 @@ public final class PetService extends Service {
             return;
         }
         resetIdle();
+    }
+
+    private boolean raisePetAboveMenu() {
+        Sprite pet = sprite;
+        if (pet == null) return false;
+        // The later application overlay is above the dialog. Keep the same Sprite
+        // instance so its pose and the pending double-tap window are preserved.
+        pet.reorderingWindow = true;
+        try {
+            windows.removeViewImmediate(pet);
+            windows.addView(pet, petParams);
+            return true;
+        } catch (WindowManager.BadTokenException | SecurityException e) {
+            sprite = null;
+            stopSelf();
+            return false;
+        } finally {
+            pet.reorderingWindow = false;
+        }
     }
 
     private void positionPet(int x, int y, Rect area, boolean update) {
@@ -195,10 +261,15 @@ public final class PetService extends Service {
     }
 
     private void dismissMenu() {
-        handler.removeCallbacks(menuTimeout);
         if (menu == null) return;
-        windows.removeView(menu);
+        if (menuOpening != null) {
+            ValueAnimator opening = menuOpening;
+            menuOpening = null;
+            opening.cancel();
+        }
+        Dialog closing = menu;
         menu = null;
+        closing.dismiss();
         resetIdle();
     }
 
@@ -209,7 +280,7 @@ public final class PetService extends Service {
             }
         };
         button.setText(label);
-        button.setAutoSizeTextTypeUniformWithConfiguration(8, 10, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        button.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
         button.setSingleLine(true);
         button.setIncludeFontPadding(true);
         button.setGravity(Gravity.CENTER);
@@ -217,13 +288,13 @@ public final class PetService extends Service {
         button.setTextColor(0xff392548);
         button.setFocusable(true);
         GradientDrawable face = new GradientDrawable();
-        face.setColor(0xfff7efff);
+        face.setColor(0xd9faf4ff);
         face.setCornerRadius(dp(5));
-        face.setStroke(dp(1), 0xffded1ed);
+        face.setStroke(dp(1), 0xb3d8cae5);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x337e53aa), face, null));
         LinearLayout.LayoutParams item = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(21));
-        item.setMargins(dp(2), dp(1), dp(2), dp(1));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(34));
+        item.setMargins(dp(6), dp(5), dp(6), dp(5));
         button.setLayoutParams(item);
         button.setOnClickListener(v -> action.run());
         return button;
@@ -236,48 +307,83 @@ public final class PetService extends Service {
         row.addView(button, column);
     }
 
-    private void addPageArrow(LinearLayout row, TextView button, String description) {
-        LinearLayout.LayoutParams item = (LinearLayout.LayoutParams) button.getLayoutParams();
-        item.width = dp(27);
-        item.height = dp(19);
-        button.setContentDescription(description);
-        row.addView(button, item);
+    private void warmFavoriteApps() {
+        String saved = prefs.getString(FavoriteAppsPage.FAVORITES, "");
+        if (saved.isEmpty()) return;
+        FavoriteAppsPage.Cache cache = favoriteCache;
+        int size = dp(32);
+        appLoader.submit(() -> cache.warm(getPackageManager(), saved.split(","), size));
     }
 
     private void toggleMenu() {
         if (menu != null) { dismissMenu(); return; }
         resetIdle();
+        ViewFlipper pages = new ViewFlipper(this);
+        FavoriteAppsPage favorites = new FavoriteAppsPage(this, prefs, appLoader, favoriteCache, this::dismissMenu);
+        TextView pageNumber = new TextView(this);
+        pageNumber.setTextSize(11);
+        pageNumber.setSingleLine(true);
+        pageNumber.setGravity(Gravity.CENTER);
+        pageNumber.setTextColor(0xff59436d);
         FrameLayout panel = new FrameLayout(this) {
+            private final int slop = ViewConfiguration.get(PetService.this).getScaledTouchSlop();
+            private float downX, downY;
+            private boolean swiping;
+
             @Override public boolean dispatchTouchEvent(MotionEvent event) {
-                handler.removeCallbacks(menuTimeout);
-                boolean handled = super.dispatchTouchEvent(event);
-                int action = event.getActionMasked();
-                if (menu == this && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
-                    handler.postDelayed(menuTimeout, MENU_IDLE_MS);
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    float radius = getWidth() * MENU_CORNER_FRACTION;
+                    float x = event.getX();
+                    float y = event.getY();
+                    float cornerX = Math.max(radius, Math.min(getWidth() - radius, x));
+                    float cornerY = Math.max(radius, Math.min(getHeight() - radius, y));
+                    if (Math.hypot(x - cornerX, y - cornerY) > radius) {
+                        dismissMenu();
+                        return true;
+                    }
                 }
-                return handled;
+                return super.dispatchTouchEvent(event);
+            }
+
+            @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    downX = event.getX();
+                    downY = event.getY();
+                    swiping = false;
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    float dx = Math.abs(event.getX() - downX);
+                    float dy = Math.abs(event.getY() - downY);
+                    swiping = dx > slop && dx > dy;
+                }
+                return swiping;
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                    float dx = event.getX() - downX;
+                    float dy = event.getY() - downY;
+                    if (Math.abs(dx) >= dp(24) && Math.abs(dx) > Math.abs(dy)) {
+                        int direction = dx < 0 ? 1 : -1;
+                        pages.setInAnimation(pageSlide(direction, 0));
+                        pages.setOutAnimation(pageSlide(0, -direction));
+                        pages.setDisplayedChild(pages.getDisplayedChild() + direction);
+                        pageNumber.setText((pages.getDisplayedChild() + 1) + " / " + pages.getChildCount());
+                    }
+                    swiping = false;
+                }
+                return true;
             }
         };
-        panel.setClickable(true);
         Rect area = workArea();
-        boolean left = petParams.x + petParams.width / 2 > area.centerX();
-        ImageView balloon = new ImageView(this);
-        balloon.setImageBitmap(cloud);
-        balloon.setScaleType(ImageView.ScaleType.FIT_XY);
-        if (left) balloon.setScaleX(-1);
-        panel.addView(balloon, new FrameLayout.LayoutParams(-1, -1));
-
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        FrameLayout.LayoutParams inner = new FrameLayout.LayoutParams(-1, -2);
-        inner.setMargins(dp(44), dp(20), dp(44), dp(28));
-        panel.addView(content, inner);
-        ViewFlipper pages = new ViewFlipper(this);
-        content.addView(pages, new LinearLayout.LayoutParams(-1, dp(50)));
+        int bubbleSize = Math.min(dp(300), Math.min(area.width(), area.height()) - dp(12));
+        FrameLayout.LayoutParams pageArea = new FrameLayout.LayoutParams(
+                Math.round(bubbleSize * 0.86f),
+                Math.min(favorites.preferredHeight(), Math.max(1, bubbleSize - dp(52))), Gravity.CENTER);
+        panel.addView(pages, pageArea);
         LinearLayout settings = new LinearLayout(this);
         settings.setOrientation(LinearLayout.VERTICAL);
         settings.setGravity(Gravity.CENTER_VERTICAL);
-        pages.addView(settings, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout actions = new LinearLayout(this);
         actions.setGravity(Gravity.CENTER);
         addMenuColumn(actions, option("立即睡觉", this::sleepNow));
@@ -288,26 +394,11 @@ public final class PetService extends Service {
         addMenuColumn(closeActions, option("退出", this::stopSelf));
         addMenuColumn(closeActions, option("关闭", this::dismissMenu));
         settings.addView(closeActions);
-        CheckBox prevent = new CheckBox(this);
-        prevent.setText("防睡眠");
-        prevent.setTextSize(10);
-        prevent.setSingleLine(true);
-        prevent.setIncludeFontPadding(false);
-        prevent.setPadding(0, 0, dp(2), 0);
-        prevent.setTextColor(0xff392548);
-        prevent.setMinHeight(0);
-        prevent.setMinimumHeight(0);
-        prevent.setChecked(preventSleep);
-        prevent.setOnCheckedChangeListener((button, checked) -> {
-            preventSleep = checked;
-            prefs.edit().putBoolean("preventSleep", checked).apply();
-            if (checked && sleeping) { sleeping = false; sprite.invalidate(); }
-            resetIdle();
-        });
         LinearLayout shortcuts = new LinearLayout(this);
         shortcuts.setOrientation(LinearLayout.VERTICAL);
         shortcuts.setGravity(Gravity.CENTER_VERTICAL);
         pages.addView(shortcuts, new FrameLayout.LayoutParams(-1, -1));
+        pages.addView(favorites, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout wechat = new LinearLayout(this);
         wechat.setGravity(Gravity.CENTER);
         addMenuColumn(wechat, option("微信扫一扫", () -> openWeChatShortcut(false)));
@@ -338,86 +429,179 @@ public final class PetService extends Service {
         recognizeAction.addView(microphone, new LinearLayout.LayoutParams(dp(31), dp(31)));
         TextView recognitionLabel = new TextView(this);
         recognitionLabel.setText("网易云听歌识曲");
-        recognitionLabel.setTextSize(10);
+        recognitionLabel.setTextSize(13);
         recognitionLabel.setTextColor(0xff392548);
         recognizeAction.addView(recognitionLabel);
-        LinearLayout sizePage = new LinearLayout(this);
-        sizePage.setOrientation(LinearLayout.VERTICAL);
-        sizePage.setGravity(Gravity.CENTER);
-        pages.addView(sizePage, new FrameLayout.LayoutParams(-1, -1));
-        TextView sizeTitle = new TextView(this);
-        sizeTitle.setText("桌宠大小");
-        sizeTitle.setTextSize(10);
-        sizeTitle.setTextColor(0xff392548);
-        LinearLayout sizeHeader = new LinearLayout(this);
-        sizeHeader.setGravity(Gravity.CENTER_VERTICAL);
-        sizeHeader.addView(sizeTitle);
-        LinearLayout.LayoutParams preventLayout = new LinearLayout.LayoutParams(-2, dp(23));
-        preventLayout.setMarginStart(dp(13));
-        sizeHeader.addView(prevent, preventLayout);
-        sizePage.addView(sizeHeader);
-        LinearLayout zoomRow = new LinearLayout(this);
-        zoomRow.setGravity(Gravity.CENTER_VERTICAL);
+        pages.addView(settings, new FrameLayout.LayoutParams(-1, -1));
 
-        SeekBar slider = new SeekBar(this);
-        slider.setMax(90);
-        slider.setProgress(zoom - 60);
-        slider.setContentDescription("桌宠大小");
-        slider.setPadding(dp(4), 0, dp(2), 0);
-        zoomRow.addView(slider, new LinearLayout.LayoutParams(0, dp(23), 1));
-        TextView label = new TextView(this);
-        label.setText(zoom + "%");
-        label.setTextSize(10);
-        label.setSingleLine(true);
-        label.setTextColor(0xff392548);
-        zoomRow.addView(label);
-        sizePage.addView(zoomRow);
-        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onStartTrackingTouch(SeekBar bar) {}
-            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                label.setText((60 + progress) + "%");
-            }
-            @Override public void onStopTrackingTouch(SeekBar bar) { resize(60 + bar.getProgress()); }
-        });
-
-        LinearLayout footer = new LinearLayout(this);
-        footer.setGravity(Gravity.CENTER);
-        TextView pageNumber = new TextView(this);
         pageNumber.setText("1 / " + pages.getChildCount());
-        pageNumber.setTextSize(10);
-        pageNumber.setGravity(Gravity.CENTER);
-        pageNumber.setTextColor(0xff59436d);
-        TextView previous = option("‹", () -> {
-            pages.showPrevious();
-            pageNumber.setText((pages.getDisplayedChild() + 1) + " / " + pages.getChildCount());
+        FrameLayout.LayoutParams footer = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        footer.bottomMargin = dp(12);
+        panel.addView(pageNumber, footer);
+        showGlassMenu(panel, area, bubbleSize);
+    }
+
+    private void showGlassMenu(FrameLayout panel, Rect area, int size) {
+        if (menuContext == null) {
+            menuContext = Build.VERSION.SDK_INT >= 30
+                    ? createDisplayContext(windows.getDefaultDisplay())
+                            .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+                    : this;
+        }
+        Dialog dialog = new Dialog(menuContext, R.style.PetGlassMenu) {
+            private final int[] panelLocation = new int[2];
+            private boolean petTap, petTapMoved;
+            private float petTapX, petTapY;
+
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                float x = event.getRawX();
+                float y = event.getRawY();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    petTap = sprite != null && sprite.isSecondTap(event.getDownTime(), x, y)
+                            && x >= petParams.x && x < petParams.x + petParams.width
+                            && y >= petParams.y && y < petParams.y + petParams.height;
+                    if (petTap) {
+                        petTapX = x;
+                        petTapY = y;
+                        petTapMoved = false;
+                        return true;
+                    }
+                    if (menuOpening != null && panel.isLaidOut()) {
+                        panel.getLocationOnScreen(panelLocation);
+                        if (x < panelLocation[0] || y < panelLocation[1]
+                                || x >= panelLocation[0] + panel.getWidth() * panel.getScaleX()
+                                || y >= panelLocation[1] + panel.getHeight() * panel.getScaleY()) {
+                            dismissMenu();
+                            return true;
+                        }
+                    }
+                } else if (petTap) {
+                    if (action == MotionEvent.ACTION_POINTER_DOWN || (sprite != null
+                            && Math.hypot(x - petTapX, y - petTapY) >= sprite.touchSlop)) {
+                        petTapMoved = true;
+                    }
+                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                        petTap = false;
+                        if (sprite != null) sprite.cancelTap();
+                        if (action == MotionEvent.ACTION_UP && !petTapMoved
+                                && event.getEventTime() - event.getDownTime() < ViewConfiguration.getLongPressTimeout()) {
+                            openChatGPT();
+                        }
+                    }
+                    return true;
+                }
+                if (action == MotionEvent.ACTION_OUTSIDE) {
+                    menuOutsideDown = event.getDownTime();
+                    dismissMenu();
+                    return true;
+                }
+                return super.dispatchTouchEvent(event);
+            }
+        };
+        dialog.setContentView(panel);
+        Window window = dialog.getWindow();
+        GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xc9fffaff, 0xb5ede3fa, 0xc1e5d6f5});
+        glass.setStroke(dp(1), 0xd9ffffff);
+        glass.setCornerRadius(size * MENU_CORNER_FRACTION);
+        WindowManager.LayoutParams params = window.getAttributes();
+        params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+        params.flags &= ~WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+        params.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+        params.format = PixelFormat.TRANSLUCENT;
+        params.gravity = Gravity.TOP | Gravity.LEFT;
+        params.windowAnimations = 0;
+        params.width = size;
+        params.height = size;
+        int endX = area.centerX() - size / 2;
+        int endY = area.centerY() - size / 2;
+        int startX = petParams.x + petParams.width / 2 - size / 2;
+        int startY = petParams.y + Math.round(petParams.height * 0.36f) - size / 2;
+        boolean animated = ValueAnimator.areAnimatorsEnabled();
+        if (animated) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            panel.setBackground(glass);
+            panel.setScaleX(0.20f);
+            panel.setScaleY(0.20f);
+            params.flags |= WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        } else {
+            window.setBackgroundDrawable(glass);
+            if (Build.VERSION.SDK_INT >= 31) window.setBackgroundBlurRadius(dp(26));
+        }
+        params.x = animated ? startX : endX;
+        params.y = animated ? startY : endY;
+        window.setAttributes(params);
+        try {
+            dialog.show();
+        } catch (WindowManager.BadTokenException | SecurityException e) {
+            return;
+        }
+        menu = dialog;
+        if (!raisePetAboveMenu()) {
+            dismissMenu();
+            return;
+        }
+        if (!animated) return;
+
+        // Keep the surface at its final size. Scaling the entire panel makes the glass
+        // and its controls grow together, independently of window-manager relayouts.
+        ValueAnimator opening = ValueAnimator.ofFloat(0f, 1f);
+        opening.setDuration(MENU_OPEN_MS);
+        opening.setInterpolator(new DecelerateInterpolator());
+        opening.addUpdateListener(animation -> {
+            float progress = (float) animation.getAnimatedValue();
+            float scale = 0.20f + 0.80f * progress;
+            panel.setScaleX(scale);
+            panel.setScaleY(scale);
+            params.x = startX + Math.round((endX - startX) * progress);
+            params.y = startY + Math.round((endY - startY) * progress);
+            window.setAttributes(params);
         });
-        TextView next = option("›", () -> {
-            pages.showNext();
-            pageNumber.setText((pages.getDisplayedChild() + 1) + " / " + pages.getChildCount());
+        opening.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator animation) {
+                if (menuOpening != animation || menu != dialog) return;
+                menuOpening = null;
+                params.flags &= ~WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                window.setAttributes(params);
+                panel.setBackground(null);
+                window.setBackgroundDrawable(glass);
+                if (Build.VERSION.SDK_INT >= 31) window.setBackgroundBlurRadius(dp(26));
+            }
         });
-        addPageArrow(footer, previous, "上一页");
-        footer.addView(pageNumber, new LinearLayout.LayoutParams(dp(39), dp(19)));
-        addPageArrow(footer, next, "下一页");
-        content.addView(footer);
-        WindowManager.LayoutParams parameters = overlay(Math.min(area.width(), dp(254)), dp(128));
-        parameters.x = Math.max(area.left, Math.min(area.right - parameters.width,
-                left ? petParams.x + petParams.width - parameters.width : petParams.x));
-        int above = petParams.y - parameters.height + dp(7);
-        parameters.y = above >= area.top ? above :
-                Math.min(area.bottom - parameters.height, petParams.y + petParams.height - dp(7));
-        menu = panel;
-        windows.addView(panel, parameters);
-        handler.postDelayed(menuTimeout, MENU_IDLE_MS);
+        menuOpening = opening;
+        panel.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                panel.getViewTreeObserver().removeOnPreDrawListener(this);
+                panel.postOnAnimation(() -> {
+                    if (menuOpening == opening && menu == dialog) opening.start();
+                });
+                return true;
+            }
+        });
+    }
+
+    private Animation pageSlide(float from, float to) {
+        TranslateAnimation slide = new TranslateAnimation(
+                Animation.RELATIVE_TO_SELF, from, Animation.RELATIVE_TO_SELF, to,
+                Animation.RELATIVE_TO_SELF, 0, Animation.RELATIVE_TO_SELF, 0);
+        slide.setDuration(PAGE_SLIDE_MS);
+        slide.setInterpolator(new DecelerateInterpolator());
+        return slide;
     }
 
     private void resize(int value) {
         zoom = value;
         int bottom = petParams.y + petParams.height;
         int center = petParams.x + petParams.width / 2;
-        petParams.width = dp(132 * zoom / 100f);
-        petParams.height = dp(180 * zoom / 100f);
+        petParams.width = dp(PET_WIDTH_DP * zoom / 100f);
+        petParams.height = dp(PET_HEIGHT_DP * zoom / 100f);
         positionPet(center - petParams.width / 2, bottom - petParams.height, workArea(), true);
-        prefs.edit().putInt("zoom", zoom).apply();
     }
 
     private void openWeChatShortcut(boolean payment) {
@@ -460,6 +644,16 @@ public final class PetService extends Service {
         Toast.makeText(this, "无法打开" + appName, Toast.LENGTH_SHORT).show();
     }
 
+    private void openCamera() {
+        dismissMenu();
+        try {
+            startActivity(new Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+            Toast.makeText(this, "无法打开系统相机", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void openChatGPT() {
         dismissMenu();
         Intent launch = getPackageManager().getLaunchIntentForPackage(CHATGPT);
@@ -478,10 +672,18 @@ public final class PetService extends Service {
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         dismissMenu();
-        if (sprite != null) positionPet(petParams.x, petParams.y, workArea(), true);
+        density = getResources().getDisplayMetrics().density;
+        favoriteCache = new FavoriteAppsPage.Cache();
+        warmFavoriteApps();
+        if (sprite != null) {
+            sprite.removeCallbacks(sprite.dockAfterDrop);
+            positionPet(petParams.x, petParams.y, workArea(), true);
+        }
     }
 
     @Override public void onDestroy() {
+        prefs.unregisterOnSharedPreferenceChangeListener(settingsListener);
+        appLoader.shutdownNow();
         dismissMenu();
         handler.removeCallbacksAndMessages(null);
         if (sprite != null) { windows.removeView(sprite); sprite = null; }
@@ -515,54 +717,83 @@ public final class PetService extends Service {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF target = new RectF();
         private final int touchSlop;
-        private float touchX, touchY;
-        private int fromY;
+        private final int doubleTapSlop;
+        private float touchX, touchY, firstTapX, firstTapY;
+        private int pendingDockSide;
         private float lastHeldX, heldTilt;
-        private boolean menuInvoked, dockSwipe;
+        private boolean gestureActive, longPressHandled, reorderingWindow;
         private long firstTapAt = -1;
-        private final Runnable singleTap = () -> {
-            firstTapAt = -1;
-            performClick();
+        private final Runnable singleTap = this::performClick;
+        private final Runnable dockAfterDrop = () -> {
+            if (gestureActive || dragging || sleeping || menu != null) return;
+            Rect area = workArea();
+            if (nearEdge(area) != pendingDockSide) return;
+            side = pendingDockSide;
+            positionPet(petParams.x, petParams.y, area, true);
+            prefs.edit().putInt("x", petParams.x).putInt("y", petParams.y).apply();
+            invalidate();
         };
 
-        private void cancelTap() {
-            removeCallbacks(singleTap);
-            firstTapAt = -1;
+        private int nearEdge(Rect area) {
+            int left = petParams.x - area.left;
+            int right = area.right - petParams.x - petParams.width;
+            if (Math.min(left, right) > dp(12)) return 0;
+            return left <= right ? -1 : 1;
         }
 
-        private void handleTap(long eventTime) {
-            if (menu != null) {
+        private void cancelTap() {
+            firstTapAt = -1;
+            removeCallbacks(singleTap);
+        }
+
+        private boolean isSecondTap(long downTime, float x, float y) {
+            return side == 0 && firstTapAt >= 0 && downTime >= firstTapAt && downTime - firstTapAt <= DOUBLE_TAP_MS
+                    && Math.hypot(x - firstTapX, y - firstTapY) <= doubleTapSlop;
+        }
+
+        private void handleTap(long eventTime, long downTime) {
+            if (side != 0) {
                 cancelTap();
                 performClick();
-                return;
-            }
-            if (firstTapAt >= 0 && eventTime - firstTapAt <= DOUBLE_TAP_MS) {
+            } else if (isSecondTap(downTime, touchX, touchY)) {
                 cancelTap();
                 openChatGPT();
-                return;
+            } else if (downTime == menuOutsideDown) {
+                cancelTap();
+            } else if (menu != null) {
+                cancelTap();
+                performClick();
+            } else {
+                firstTapAt = eventTime;
+                firstTapX = touchX;
+                firstTapY = touchY;
+                postDelayed(singleTap, SINGLE_TAP_MS);
             }
-            cancelTap();
-            firstTapAt = eventTime;
-            postDelayed(singleTap, DOUBLE_TAP_MS + 1);
         }
 
         @Override protected void onDetachedFromWindow() {
-            removeCallbacks(longPress);
-            cancelTap();
+            if (!reorderingWindow) {
+                removeCallbacks(longPress);
+                removeCallbacks(dockAfterDrop);
+                cancelTap();
+            }
             super.onDetachedFromWindow();
         }
 
         private final Runnable longPress = () -> {
             cancelTap();
-            menuInvoked = true;
+            longPressHandled = true;
             performLongClick();
         };
 
         Sprite() {
             super(PetService.this);
-            touchSlop = ViewConfiguration.get(PetService.this).getScaledTouchSlop();
-            setContentDescription("龙娘桌宠，长按打开菜单");
-            setOnLongClickListener(v -> { toggleMenu(); return true; });
+            ViewConfiguration gestures = ViewConfiguration.get(PetService.this);
+            touchSlop = gestures.getScaledTouchSlop();
+            doubleTapSlop = Math.min(gestures.getScaledDoubleTapSlop(), dp(42));
+            setClickable(true);
+            setContentDescription("龙娘桌宠，单点菜单，双击 ChatGPT，长按相机");
+            setOnLongClickListener(v -> { openCamera(); return true; });
         }
 
         private void drawPose(Canvas canvas, Bitmap pose, float height, float align, PoseMotion motion, long time) {
@@ -634,27 +865,20 @@ public final class PetService extends Service {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     touchX = e.getRawX(); touchY = e.getRawY();
-                    fromY = petParams.y;
-                    menuInvoked = false;
-                    dockSwipe = false;
+                    if (isSecondTap(e.getDownTime(), touchX, touchY)) removeCallbacks(singleTap);
+                    else cancelTap();
+                    removeCallbacks(dockAfterDrop);
+                    gestureActive = true;
+                    longPressHandled = false;
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                     resetIdle();
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    if (menuInvoked) return true;
+                    if (!gestureActive || longPressHandled) return true;
                     float dx = e.getRawX() - touchX;
                     float dy = e.getRawY() - touchY;
                     if (!dragging && Math.hypot(dx, dy) < touchSlop) return true;
                     cancelTap();
-                    if (side != 0) {
-                        dockSwipe = true;
-                        removeCallbacks(longPress);
-                        if (Math.abs(dy) >= touchSlop) {
-                            dismissMenu();
-                            positionPet(petParams.x, fromY + Math.round(dy), workArea(), true);
-                        }
-                        return true;
-                    }
                     if (!dragging) {
                         dismissMenu();
                         removeCallbacks(longPress);
@@ -677,22 +901,27 @@ public final class PetService extends Service {
                     invalidate();
                     return true;
                 case MotionEvent.ACTION_UP:
+                    if (!gestureActive) return true;
+                    gestureActive = false;
                     removeCallbacks(longPress);
                     if (dragging) {
                         dragging = false;
                         petParams.flags &= ~WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
                         Rect area = workArea();
-                        if (petParams.x <= area.left + dp(12)) side = -1;
-                        else if (petParams.x + petParams.width >= area.right - dp(12)) side = 1;
                         positionPet(petParams.x, petParams.y, area, true);
                         prefs.edit().putInt("x", petParams.x).putInt("y", petParams.y).apply();
+                        pendingDockSide = nearEdge(area);
+                        if (pendingDockSide != 0) postDelayed(dockAfterDrop, DOCK_DELAY_MS);
                         invalidate();
-                    } else if (dockSwipe) {
-                        prefs.edit().putInt("y", petParams.y).apply();
-                    } else if (!menuInvoked) handleTap(e.getEventTime());
+                    } else if (!longPressHandled) {
+                        handleTap(e.getEventTime(), e.getDownTime());
+                    }
                     resetIdle();
                     return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
                 case MotionEvent.ACTION_CANCEL:
+                    if (!gestureActive) return true;
+                    gestureActive = false;
                     cancelTap();
                     removeCallbacks(longPress);
                     if (dragging) {
@@ -710,8 +939,7 @@ public final class PetService extends Service {
 
         @Override public boolean performClick() {
             super.performClick();
-            if (menu != null) dismissMenu();
-            else if (side != 0) {
+            if (side != 0) {
                 Rect area = workArea();
                 undockDirection = -side;
                 int x = petParams.x + undockDirection * dp(27);
@@ -719,8 +947,14 @@ public final class PetService extends Service {
                 positionPet(x, petParams.y, area, true);
                 prefs.edit().putInt("x", petParams.x).putInt("y", petParams.y).apply();
                 undockedAt = SystemClock.uptimeMillis();
-            } else if (sleeping) sleeping = false;
+                dismissMenu();
+                invalidate();
+                resetIdle();
+                return true;
+            }
+            if (sleeping) sleeping = false;
             else tappedAt = SystemClock.uptimeMillis();
+            toggleMenu();
             invalidate();
             resetIdle();
             return true;

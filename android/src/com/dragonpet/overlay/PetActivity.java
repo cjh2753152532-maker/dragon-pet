@@ -3,6 +3,7 @@ package com.dragonpet.overlay;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -10,7 +11,10 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -25,14 +29,17 @@ public final class PetActivity extends Activity {
         content.setGravity(Gravity.CENTER);
         int padding = (int)(28 * getResources().getDisplayMetrics().density);
         content.setPadding(padding, padding, padding, padding);
-        content.setBackgroundColor(0xfffaf5ff);
+        ScrollView screen = new ScrollView(this);
+        screen.setFillViewport(true);
+        screen.setBackgroundColor(0xfffaf5ff);
+        screen.addView(content);
         TextView title = new TextView(this);
         title.setText("龙娘桌宠");
         title.setTextSize(28);
         title.setTextColor(0xff352446);
         content.addView(title);
         TextView hint = new TextView(this);
-        hint.setText("拖动角色移动，长按打开气泡菜单。\n隐藏后，可从通知或此页面恢复。");
+        hint.setText("单点打开气泡，左右滑动翻页，长按打开相机。\n隐藏后，可从通知或此页面恢复。");
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, padding / 2, 0, padding / 2);
         content.addView(hint);
@@ -46,7 +53,42 @@ public final class PetActivity extends Activity {
             Toast.makeText(this, "桌宠已退出", Toast.LENGTH_SHORT).show();
         });
         content.addView(stop);
-        setContentView(content);
+        addSettings(content, padding);
+        setContentView(screen);
+    }
+
+    private void addSettings(LinearLayout content, int padding) {
+        SharedPreferences settings = getSharedPreferences(PetService.PREFS_NAME, MODE_PRIVATE);
+        int zoom = settings.getInt(PetService.PREF_ZOOM, PetService.DEFAULT_ZOOM);
+        TextView size = new TextView(this);
+        size.setText("桌宠大小  " + zoom + "%");
+        size.setTextColor(0xff352446);
+        size.setTextSize(16);
+        size.setPadding(0, padding, 0, 0);
+        content.addView(size);
+
+        SeekBar slider = new SeekBar(this);
+        slider.setMax(PetService.MAX_ZOOM - PetService.MIN_ZOOM);
+        slider.setProgress(zoom - PetService.MIN_ZOOM);
+        slider.setContentDescription("桌宠大小");
+        content.addView(slider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                int value = PetService.MIN_ZOOM + progress;
+                size.setText("桌宠大小  " + value + "%");
+                if (fromUser) settings.edit().putInt(PetService.PREF_ZOOM, value).apply();
+            }
+        });
+
+        CheckBox prevent = new CheckBox(this);
+        prevent.setText("防睡眠");
+        prevent.setChecked(settings.getBoolean(PetService.PREF_PREVENT_SLEEP, false));
+        prevent.setOnCheckedChangeListener((button, checked) ->
+                settings.edit().putBoolean(PetService.PREF_PREVENT_SLEEP, checked).apply());
+        content.addView(prevent);
     }
 
     @Override protected void onResume() {

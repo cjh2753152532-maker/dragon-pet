@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Toolchain = (Join-Path $env:LOCALAPPDATA 'DragonPetAndroidToolchain'),
     [string]$Output = (Join-Path $PSScriptRoot 'build/DragonDesktopPet.apk'),
     [string]$KeyStore = (Join-Path $env:LOCALAPPDATA 'DragonPetAndroidToolchain/dragon-pet.jks')
@@ -48,7 +48,6 @@ function Save-Asset($image,[string]$name) {
 Save-Asset (Import-Cutout (Join-Path $root 'sleep-reference.png') @(0.039,0.095,0.895,0.794)) 'sleep.png'
 Save-Asset (Import-Cutout (Join-Path $root 'held-reference.png') @(0.187,0.084,0.559,0.897)) 'held.png'
 Save-Asset (Import-Cutout (Join-Path $root 'peek-reference.png') @(0.211,0,0.571,1) -GreenScreen) 'peek.png'
-Save-Asset (Import-Cutout (Join-Path $root 'bubble-reference.png') @(0.012,0.12,0.98,0.83)) 'cloud.png'
 foreach ($file in @('standing-hair-base.png','standing-wing-left.png','standing-wing-right.png',
     'motion-standing.png','motion-held.png','motion-sleep.png','motion-peek.png')) {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination $assets -Force
