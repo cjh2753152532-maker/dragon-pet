@@ -56,6 +56,8 @@ public final class PetService extends Service {
     private static final long SINGLE_TAP_MS = 150;
     private static final long DOUBLE_TAP_MS = 300;
     private static final long DOCK_DELAY_MS = 2000;
+    private static final int DOCK_DASH_MS = 130;
+    private static final int DOCK_ANIMATION_MS = 585;
     private static final int PAGE_SLIDE_MS = 220;
     private static final int MENU_OPEN_MS = 380;
     private static final float MENU_CORNER_FRACTION = 0.043f;
@@ -75,15 +77,14 @@ public final class PetService extends Service {
     private Dialog menu;
     private ValueAnimator menuOpening;
     private WindowManager.LayoutParams petParams;
-    private Bitmap base, leftWing, rightWing, sleep, held, peek;
+    private Bitmap base, leftWing, rightWing, sleep, held, peek, wind;
     private PoseMotion standingMotion, heldMotion, sleepMotion, peekMotion;
     private float density;
     private int zoom;
     private int side;
     private boolean sleeping, dragging, preventSleep;
-    private long tappedAt, undockedAt;
+    private long tappedAt;
     private long menuOutsideDown = -1;
-    private int undockDirection;
     private final Runnable fallAsleep = () -> { if (!preventSleep && !dragging && menu == null && side == 0) sleepNow(); };
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsListener = (settings, key) -> {
         if (PREF_ZOOM.equals(key)) {
@@ -115,6 +116,7 @@ public final class PetService extends Service {
         sleep = bitmap("sleep.png");
         held = bitmap("held.png");
         peek = bitmap("peek.png");
+        wind = bitmap("wind.png");
         standingMotion = new PoseMotion(bitmap("motion-standing.png"), 32, 4100);
         heldMotion = new PoseMotion(bitmap("motion-held.png"), 16, 2200);
         sleepMotion = new PoseMotion(bitmap("motion-sleep.png"), 16, 3250);
@@ -193,7 +195,7 @@ public final class PetService extends Service {
         sprite = new Sprite();
         int width = dp(PET_WIDTH_DP * zoom / 100f);
         int height = dp(PET_HEIGHT_DP * zoom / 100f);
-        int x = prefs.getInt("x", area.right - width - dp(12));
+        int x = prefs.getInt("x", area.right - width);
         int y = prefs.getInt("y", area.bottom - height - dp(32));
         sleeping = false;
         dragging = false;
@@ -207,6 +209,8 @@ public final class PetService extends Service {
             stopSelf();
             return;
         }
+        sprite.pendingDockSide = sprite.nearEdge(area);
+        sprite.scheduleDock();
         resetIdle();
     }
 
@@ -246,6 +250,8 @@ public final class PetService extends Service {
         dismissMenu();
         side = 0;
         sleeping = true;
+        sprite.clearDockRequest();
+        sprite.cancelDockAnimation();
         handler.removeCallbacks(fallAsleep);
         sprite.invalidate();
     }
@@ -270,6 +276,7 @@ public final class PetService extends Service {
         Dialog closing = menu;
         menu = null;
         closing.dismiss();
+        if (sprite != null) sprite.scheduleDock();
         resetIdle();
     }
 
@@ -676,8 +683,9 @@ public final class PetService extends Service {
         favoriteCache = new FavoriteAppsPage.Cache();
         warmFavoriteApps();
         if (sprite != null) {
-            sprite.removeCallbacks(sprite.dockAfterDrop);
+            sprite.cancelDockAnimation();
             positionPet(petParams.x, petParams.y, workArea(), true);
+            sprite.scheduleDock();
         }
     }
 
@@ -716,6 +724,7 @@ public final class PetService extends Service {
     private final class Sprite extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF target = new RectF();
+        private final Path handClip = new Path();
         private final int touchSlop;
         private final int doubleTapSlop;
         private float touchX, touchY, firstTapX, firstTapY;
@@ -724,15 +733,48 @@ public final class PetService extends Service {
         private boolean gestureActive, longPressHandled, reorderingWindow;
         private long firstTapAt = -1;
         private final Runnable singleTap = this::performClick;
-        private final Runnable dockAfterDrop = () -> {
-            if (gestureActive || dragging || sleeping || menu != null) return;
-            Rect area = workArea();
-            if (nearEdge(area) != pendingDockSide) return;
-            side = pendingDockSide;
-            positionPet(petParams.x, petParams.y, area, true);
+        private long dockStartedAt;
+        private final Runnable alignDockWindow = () -> {
+            if (side == 0 || sprite != this) return;
+            positionPet(petParams.x, petParams.y, workArea(), true);
             prefs.edit().putInt("x", petParams.x).putInt("y", petParams.y).apply();
             invalidate();
         };
+        private final Runnable dockAfterDrop = () -> {
+            if (pendingDockSide == 0 || gestureActive || dragging || sleeping || menu != null) return;
+            Rect area = workArea();
+            if (nearEdge(area) != pendingDockSide) {
+                pendingDockSide = 0;
+                return;
+            }
+            cancelTap();
+            side = pendingDockSide;
+            pendingDockSide = 0;
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                dockStartedAt = SystemClock.uptimeMillis();
+                postDelayed(alignDockWindow, DOCK_DASH_MS);
+                invalidate();
+            } else {
+                alignDockWindow.run();
+            }
+        };
+
+        private void scheduleDock() {
+            removeCallbacks(dockAfterDrop);
+            if (pendingDockSide != 0 && !gestureActive && !dragging && !sleeping && menu == null) {
+                postDelayed(dockAfterDrop, DOCK_DELAY_MS);
+            }
+        }
+
+        private void clearDockRequest() {
+            pendingDockSide = 0;
+            removeCallbacks(dockAfterDrop);
+        }
+
+        private void cancelDockAnimation() {
+            dockStartedAt = 0;
+            removeCallbacks(alignDockWindow);
+        }
 
         private int nearEdge(Rect area) {
             int left = petParams.x - area.left;
@@ -774,7 +816,8 @@ public final class PetService extends Service {
         @Override protected void onDetachedFromWindow() {
             if (!reorderingWindow) {
                 removeCallbacks(longPress);
-                removeCallbacks(dockAfterDrop);
+                clearDockRequest();
+                cancelDockAnimation();
                 cancelTap();
             }
             super.onDetachedFromWindow();
@@ -804,6 +847,96 @@ public final class PetService extends Service {
             else motion.draw(canvas, target, paint, time);
         }
 
+        private void drawStanding(Canvas canvas, long time, boolean animated) {
+            float age = (time % 4100) / 4100f;
+            float h = getHeight() * 0.94f;
+            drawPose(canvas, base, h, 0.5f, animated ? standingMotion : null, time);
+            RectF poseBounds = new RectF(target);
+            float angle = 3.6f * (float)Math.sin(age * Math.PI * 4);
+            canvas.save();
+            canvas.rotate(angle, poseBounds.left + poseBounds.width() * 0.373f,
+                    poseBounds.top + poseBounds.height() * 0.619f);
+            canvas.drawBitmap(leftWing, null, poseBounds, paint);
+            canvas.restore();
+            canvas.save();
+            float rightAngle = animated ? (float)(-3.6 * Math.sin(age * Math.PI * 4 + 0.17)) : 0;
+            canvas.rotate(rightAngle, poseBounds.left + poseBounds.width() * 0.652f,
+                    poseBounds.top + poseBounds.height() * 0.619f);
+            canvas.drawBitmap(rightWing, null, poseBounds, paint);
+            canvas.restore();
+        }
+
+        private float dockEase(long age, int start, int end) {
+            float remaining = 1f - Math.max(0f, Math.min(1f, (age - start) / (float)(end - start)));
+            return 1f - remaining * remaining * remaining;
+        }
+
+        private void drawDockAnimation(Canvas canvas, long age, long time) {
+            float width = getWidth();
+            float height = getHeight();
+            if (age < DOCK_DASH_MS) {
+                canvas.save();
+                canvas.translate(side * width * 1.06f * dockEase(age, 0, 125), 0);
+                paint.setAlpha(Math.round(255 * (1f - dockEase(age, 85, 130))));
+                drawStanding(canvas, time, true);
+                paint.setAlpha(255);
+                canvas.restore();
+            }
+
+            canvas.save();
+            if (side < 0) canvas.scale(-1, 1, width / 2f, height / 2f);
+            if (age >= 60 && age < 285) {
+                float windWidth = width * 0.76f;
+                float windHeight = windWidth * wind.getHeight() / wind.getWidth();
+                float x = width - windWidth - width * 0.10f
+                        + width * (-0.36f + 0.42f * dockEase(age, 95, 280));
+                float top = height * 0.39f;
+                target.set(x, top, x + windWidth, top + windHeight);
+                float opacity = 0.95f * dockEase(age, 60, 115)
+                        - 0.15f * dockEase(age, 115, 180) - 0.80f * dockEase(age, 180, 285);
+                paint.setAlpha(Math.round(255 * opacity));
+                canvas.drawBitmap(wind, null, target, paint);
+                paint.setAlpha(255);
+            }
+
+            float peekHeight = height * 0.82f;
+            float peekWidth = peekHeight * peek.getWidth() / peek.getHeight();
+            target.set(width - peekWidth, height - peekHeight, width, height);
+            if (age >= 337) {
+                float shift = peekHeight * (0.655f - 0.694f * dockEase(age, 337, 474)
+                        + 0.052f * dockEase(age, 474, 530) - 0.013f * dockEase(age, 530, 585));
+                canvas.save();
+                canvas.translate(shift, 0);
+                paint.setAlpha(Math.round(255 * dockEase(age, 337, 380)));
+                canvas.drawBitmap(peek, null, target, paint);
+                paint.setAlpha(255);
+                canvas.restore();
+            }
+            drawDockHand(canvas, age, 245, 480, 0.474f);
+            drawDockHand(canvas, age, 291, 510, 0.587f);
+            canvas.restore();
+        }
+
+        private void drawDockHand(Canvas canvas, long age, int start, int fade, float centerY) {
+            if (age < start || age >= 560) return;
+            float width = target.width();
+            float height = target.height();
+            float x = target.left + 0.952f * width;
+            float y = target.top + centerY * height;
+            float shift = height * (0.070f - 0.079f * dockEase(age, start, start + 48)
+                    + 0.009f * dockEase(age, start + 48, start + 78));
+            canvas.save();
+            canvas.translate(shift, 0);
+            handClip.rewind();
+            handClip.addOval(x - width * 0.054f, y - height * 0.036f,
+                    x + width * 0.054f, y + height * 0.036f, Path.Direction.CW);
+            canvas.clipPath(handClip);
+            paint.setAlpha(Math.round(255 * dockEase(age, start, start + 27) * (1f - dockEase(age, fade, 560))));
+            canvas.drawBitmap(peek, null, target, paint);
+            paint.setAlpha(255);
+            canvas.restore();
+        }
+
         @Override public void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             boolean animated = android.animation.ValueAnimator.areAnimatorsEnabled();
@@ -826,37 +959,24 @@ public final class PetService extends Service {
                     postInvalidateDelayed(24);
                 }
             } else if (side != 0) {
+                long dockAge = time - dockStartedAt;
+                if (animated && dockStartedAt > 0 && dockAge < DOCK_ANIMATION_MS) {
+                    drawDockAnimation(canvas, dockAge, time);
+                    postInvalidateOnAnimation();
+                    return;
+                }
+                dockStartedAt = 0;
                 canvas.save();
                 if (side < 0) canvas.scale(-1, 1, getWidth() / 2f, getHeight() / 2f);
                 drawPose(canvas, peek, getHeight() * 0.82f, 1f, animated ? peekMotion : null, time);
                 canvas.restore();
             } else {
-                long sinceUndock = SystemClock.uptimeMillis() - undockedAt;
-                if (undockedAt > 0 && sinceUndock < 235) {
-                    float t = sinceUndock / 235f;
-                    float travel = (1 - t) * (1 - t);
-                    canvas.translate(-undockDirection * dp(9) * travel, 0);
-                }
                 long sinceTap = SystemClock.uptimeMillis() - tappedAt;
                 if (tappedAt > 0 && sinceTap < 295) {
                     float squash = 1 - 0.095f * (float)Math.sin(sinceTap / 295f * Math.PI);
                     canvas.scale(1, squash, getWidth() / 2f, getHeight());
                 }
-                float h = getHeight() * 0.94f;
-                drawPose(canvas, base, h, 0.5f, animated ? standingMotion : null, time);
-                RectF poseBounds = new RectF(target);
-                float angle = 3.6f * (float)Math.sin(age * Math.PI * 4);
-                canvas.save();
-                canvas.rotate(angle, poseBounds.left + poseBounds.width() * 0.373f,
-                        poseBounds.top + poseBounds.height() * 0.619f);
-                canvas.drawBitmap(leftWing, null, poseBounds, paint);
-                canvas.restore();
-                canvas.save();
-                float rightAngle = animated ? (float)(-3.6 * Math.sin(age * Math.PI * 4 + 0.17)) : 0;
-                canvas.rotate(rightAngle, poseBounds.left + poseBounds.width() * 0.652f,
-                        poseBounds.top + poseBounds.height() * 0.619f);
-                canvas.drawBitmap(rightWing, null, poseBounds, paint);
-                canvas.restore();
+                drawStanding(canvas, time, animated);
             }
             if (animated && isShown()) postInvalidateDelayed(65);
         }
@@ -880,6 +1000,8 @@ public final class PetService extends Service {
                     if (!dragging && Math.hypot(dx, dy) < touchSlop) return true;
                     cancelTap();
                     if (!dragging) {
+                        clearDockRequest();
+                        cancelDockAnimation();
                         dismissMenu();
                         removeCallbacks(longPress);
                         sleeping = false;
@@ -911,11 +1033,11 @@ public final class PetService extends Service {
                         positionPet(petParams.x, petParams.y, area, true);
                         prefs.edit().putInt("x", petParams.x).putInt("y", petParams.y).apply();
                         pendingDockSide = nearEdge(area);
-                        if (pendingDockSide != 0) postDelayed(dockAfterDrop, DOCK_DELAY_MS);
                         invalidate();
                     } else if (!longPressHandled) {
                         handleTap(e.getEventTime(), e.getDownTime());
                     }
+                    scheduleDock();
                     resetIdle();
                     return true;
                 case MotionEvent.ACTION_POINTER_DOWN:
@@ -929,6 +1051,7 @@ public final class PetService extends Service {
                         petParams.flags &= ~WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
                         positionPet(petParams.x, petParams.y, workArea(), true);
                     }
+                    scheduleDock();
                     resetIdle();
                     invalidate();
                     return true;
@@ -941,13 +1064,15 @@ public final class PetService extends Service {
             super.performClick();
             if (side != 0) {
                 Rect area = workArea();
-                undockDirection = -side;
-                int x = petParams.x + undockDirection * dp(27);
+                cancelDockAnimation();
+                pendingDockSide = side;
+                int edgeX = side < 0 ? area.left : area.right - petParams.width;
                 side = 0;
-                positionPet(x, petParams.y, area, true);
+                positionPet(edgeX, petParams.y, area, true);
                 prefs.edit().putInt("x", petParams.x).putInt("y", petParams.y).apply();
-                undockedAt = SystemClock.uptimeMillis();
+                tappedAt = SystemClock.uptimeMillis();
                 dismissMenu();
+                scheduleDock();
                 invalidate();
                 resetIdle();
                 return true;

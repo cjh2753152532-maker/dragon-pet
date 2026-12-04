@@ -48,6 +48,7 @@ function Save-Asset($image,[string]$name) {
 Save-Asset (Import-Cutout (Join-Path $root 'sleep-reference.png') @(0.039,0.095,0.895,0.794)) 'sleep.png'
 Save-Asset (Import-Cutout (Join-Path $root 'held-reference.png') @(0.187,0.084,0.559,0.897)) 'held.png'
 Save-Asset (Import-Cutout (Join-Path $root 'peek-reference.png') @(0.211,0,0.571,1) -GreenScreen) 'peek.png'
+Save-Asset (Import-Cutout (Join-Path $root 'wind-reference.png') @(0,0.223,1,0.558)) 'wind.png'
 foreach ($file in @('standing-hair-base.png','standing-wing-left.png','standing-wing-right.png',
     'motion-standing.png','motion-held.png','motion-sleep.png','motion-peek.png')) {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination $assets -Force
