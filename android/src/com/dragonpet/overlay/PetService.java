@@ -54,12 +54,13 @@ public final class PetService extends Service {
     private static final float GRIP_Y = 0.035f;
     private static final long IDLE_TIME = 120000;
     private static final long SINGLE_TAP_MS = 150;
-    private static final long DOUBLE_TAP_MS = 300;
+    private static final long DOUBLE_TAP_MS = 150;
     private static final long DOCK_DELAY_MS = 2000;
     private static final int DOCK_DASH_MS = 130;
     private static final int DOCK_ANIMATION_MS = 585;
     private static final int PAGE_SLIDE_MS = 220;
     private static final int MENU_OPEN_MS = 380;
+    private static final int MENU_CLOSE_MS = 200;
     private static final float MENU_CORNER_FRACTION = 0.043f;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -76,6 +77,10 @@ public final class PetService extends Service {
     private Context menuContext;
     private Dialog menu;
     private ValueAnimator menuOpening;
+    private FrameLayout menuPanel;
+    private GradientDrawable menuGlass;
+    private Dialog fadingMenu;
+    private ValueAnimator menuClosing;
     private WindowManager.LayoutParams petParams;
     private Bitmap base, leftWing, rightWing, sleep, held, peek, wind;
     private PoseMotion standingMotion, heldMotion, sleepMotion, peekMotion;
@@ -257,7 +262,7 @@ public final class PetService extends Service {
     }
 
     private void hidePet() {
-        dismissMenu();
+        dismissMenu(false);
         handler.removeCallbacks(fallAsleep);
         if (sprite != null) {
             windows.removeView(sprite);
@@ -267,6 +272,23 @@ public final class PetService extends Service {
     }
 
     private void dismissMenu() {
+        dismissMenu(true);
+    }
+
+    private void finishMenuFade() {
+        if (menuClosing != null) {
+            ValueAnimator previous = menuClosing;
+            menuClosing = null;
+            previous.cancel();
+        }
+        if (fadingMenu != null) {
+            fadingMenu.dismiss();
+            fadingMenu = null;
+        }
+    }
+
+    private void dismissMenu(boolean animate) {
+        if (!animate) finishMenuFade();
         if (menu == null) return;
         if (menuOpening != null) {
             ValueAnimator opening = menuOpening;
@@ -274,10 +296,52 @@ public final class PetService extends Service {
             opening.cancel();
         }
         Dialog closing = menu;
+        FrameLayout panel = menuPanel;
+        GradientDrawable glass = menuGlass;
         menu = null;
-        closing.dismiss();
+        menuPanel = null;
+        menuGlass = null;
+        if (animate && ValueAnimator.areAnimatorsEnabled() && panel.isLaidOut()) {
+            animateMenuClose(closing, panel, glass);
+        } else {
+            closing.dismiss();
+        }
         if (sprite != null) sprite.scheduleDock();
         resetIdle();
+    }
+
+    private void animateMenuClose(Dialog dialog, FrameLayout panel, GradientDrawable glass) {
+        finishMenuFade();
+        fadingMenu = dialog;
+        Window window = dialog.getWindow();
+        if (Build.VERSION.SDK_INT >= 31) window.setBackgroundBlurRadius(0);
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        panel.setBackground(glass);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH);
+        window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+        window.getDecorView().setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+
+        float initialScale = panel.getScaleX();
+        ValueAnimator closing = ValueAnimator.ofFloat(0f, 1f);
+        closing.setDuration(MENU_CLOSE_MS);
+        closing.setInterpolator(new DecelerateInterpolator());
+        closing.addUpdateListener(animation -> {
+            float progress = (float) animation.getAnimatedValue();
+            float scale = initialScale * (1f - 0.78f * progress);
+            panel.setScaleX(scale);
+            panel.setScaleY(scale);
+            panel.setAlpha(1f - progress);
+        });
+        closing.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator animation) {
+                if (menuClosing != animation) return;
+                menuClosing = null;
+                fadingMenu = null;
+                dialog.dismiss();
+            }
+        });
+        menuClosing = closing;
+        closing.start();
     }
 
     private TextView option(String label, Runnable action) {
@@ -450,7 +514,13 @@ public final class PetService extends Service {
         showGlassMenu(panel, area, bubbleSize);
     }
 
+    private boolean isOverPet(float x, float y) {
+        return sprite != null && x >= petParams.x && x < petParams.x + petParams.width
+                && y >= petParams.y && y < petParams.y + petParams.height;
+    }
+
     private void showGlassMenu(FrameLayout panel, Rect area, int size) {
+        finishMenuFade();
         if (menuContext == null) {
             menuContext = Build.VERSION.SDK_INT >= 30
                     ? createDisplayContext(windows.getDefaultDisplay())
@@ -467,10 +537,9 @@ public final class PetService extends Service {
                 float x = event.getRawX();
                 float y = event.getRawY();
                 if (action == MotionEvent.ACTION_DOWN) {
-                    petTap = sprite != null && sprite.isSecondTap(event.getDownTime(), x, y)
-                            && x >= petParams.x && x < petParams.x + petParams.width
-                            && y >= petParams.y && y < petParams.y + petParams.height;
+                    petTap = isOverPet(x, y) && sprite.isSecondTap(event.getDownTime(), x, y);
                     if (petTap) {
+                        sprite.removeCallbacks(sprite.singleTap);
                         petTapX = x;
                         petTapY = y;
                         petTapMoved = false;
@@ -501,6 +570,8 @@ public final class PetService extends Service {
                     return true;
                 }
                 if (action == MotionEvent.ACTION_OUTSIDE) {
+                    // The pet handles its own tap even while the dialog is visible.
+                    if (isOverPet(x, y)) return true;
                     menuOutsideDown = event.getDownTime();
                     dismissMenu();
                     return true;
@@ -550,8 +621,10 @@ public final class PetService extends Service {
             return;
         }
         menu = dialog;
+        menuPanel = panel;
+        menuGlass = glass;
         if (!raisePetAboveMenu()) {
-            dismissMenu();
+            dismissMenu(false);
             return;
         }
         if (!animated) return;
@@ -678,7 +751,7 @@ public final class PetService extends Service {
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        dismissMenu();
+        dismissMenu(false);
         density = getResources().getDisplayMetrics().density;
         favoriteCache = new FavoriteAppsPage.Cache();
         warmFavoriteApps();
@@ -692,7 +765,7 @@ public final class PetService extends Service {
     @Override public void onDestroy() {
         prefs.unregisterOnSharedPreferenceChangeListener(settingsListener);
         appLoader.shutdownNow();
-        dismissMenu();
+        dismissMenu(false);
         handler.removeCallbacksAndMessages(null);
         if (sprite != null) { windows.removeView(sprite); sprite = null; }
         stopForeground(STOP_FOREGROUND_REMOVE);
@@ -789,22 +862,16 @@ public final class PetService extends Service {
         }
 
         private boolean isSecondTap(long downTime, float x, float y) {
-            return side == 0 && firstTapAt >= 0 && downTime >= firstTapAt && downTime - firstTapAt <= DOUBLE_TAP_MS
+            return firstTapAt >= 0 && downTime >= firstTapAt && downTime - firstTapAt <= DOUBLE_TAP_MS
                     && Math.hypot(x - firstTapX, y - firstTapY) <= doubleTapSlop;
         }
 
         private void handleTap(long eventTime, long downTime) {
-            if (side != 0) {
-                cancelTap();
-                performClick();
-            } else if (isSecondTap(downTime, touchX, touchY)) {
+            if (isSecondTap(downTime, touchX, touchY)) {
                 cancelTap();
                 openChatGPT();
             } else if (downTime == menuOutsideDown) {
                 cancelTap();
-            } else if (menu != null) {
-                cancelTap();
-                performClick();
             } else {
                 firstTapAt = eventTime;
                 firstTapX = touchX;
