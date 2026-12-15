@@ -1,9 +1,9 @@
-﻿param([switch]$Check, [switch]$PreviewMenu, [string]$PreviewPath, [ValidateSet('Free','Left','Right')][string]$PreviewSide = 'Free', [ValidateRange(60,150)][int]$PreviewScale = 100)
+﻿param([switch]$Check, [switch]$PreviewMenu, [string]$PreviewPath, [ValidateSet('Free','Left','Right')][string]$PreviewSide = 'Free', [ValidateRange(60,150)][int]$PreviewScale = 100, [int]$LauncherPid = 0)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
 function Import-Cutout($file, $bounds, [switch]$GreenScreen) {
-    $source = [Windows.Media.Imaging.BitmapImage]::new([uri](Join-Path $PSScriptRoot $file))
+    $source = Read-PetBitmap $file
     $rect = [Windows.Int32Rect]::new(
         [int]($source.PixelWidth * $bounds[0]), [int]($source.PixelHeight * $bounds[1]),
         [int]($source.PixelWidth * $bounds[2]), [int]($source.PixelHeight * $bounds[3]))
@@ -52,28 +52,44 @@ function Import-Cutout($file, $bounds, [switch]$GreenScreen) {
     return [Windows.Media.Imaging.BitmapSource]::Create($width,$height,96,96,[Windows.Media.PixelFormats]::Bgra32,$null,$pixels,$width*4)
 }
 
+function Read-PetBitmap([string]$file) {
+    $image = [Windows.Media.Imaging.BitmapImage]::new()
+    $image.BeginInit()
+    $image.CacheOption = [Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+    $stream = [IO.File]::OpenRead((Join-Path $PSScriptRoot $file))
+    try {
+        $image.StreamSource = $stream
+        $image.EndInit()
+    } finally { $stream.Dispose() }
+    $image.Freeze()
+    return $image
+}
+
 $codexHome = $env:CODEX_HOME
 if (!$codexHome) { $codexHome = Join-Path $env:USERPROFILE '.codex' }
 $sessions = Join-Path $codexHome 'sessions'
 $cache = @{}
 
-function Read-Metrics($file, [switch]$Full) {
+function Read-Metrics($file, [switch]$Full, $prior, [long]$span=524288) {
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     $stream = [IO.File]::Open($file.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,$share)
     try {
         $offset = 0L
-        if (!$Full) { $offset = [Math]::Max(0, $stream.Length - 8388608) }
+        if (!$Full) { $offset = [Math]::Max(0L, $stream.Length - $span) }
+        if ($prior) { $offset = $prior.Offset }
         [void]$stream.Seek($offset,[IO.SeekOrigin]::Begin)
         $reader = [IO.StreamReader]::new($stream)
-        if ($offset) { [void]$reader.ReadLine() }
-        $total = $null
+        if ($offset -and !$prior) { [void]$reader.ReadLine() }
+        $total = $prior.Total
         if (!$offset) { $total = 0L }
-        $active = $null
-        $round = $null
+        $active = if ($prior.Active) { $prior.Active.Clone() }
+        $round = $prior.Round
         $rounds = [Collections.Generic.List[object]]::new()
-        $quota = $null
+        $quota = $prior.Quota
+        $hasBaseline = !$offset -or ($null -ne $prior)
         while (!$reader.EndOfStream) {
             $line = $reader.ReadLine()
+            if ($line.Length -gt 32768 -and $line.Substring(0,256) -notmatch 'event_msg') { continue }
             if ($line -notmatch '"type"\s*:\s*"(token_count|task_started|task_complete|turn_aborted)"') { continue }
             try { $event = ConvertFrom-Json -InputObject $line } catch { continue }
             if ($event.type -ne 'event_msg') { continue }
@@ -84,7 +100,8 @@ function Read-Metrics($file, [switch]$Full) {
                     $active = $null
                     if ((!$p.root_turn_id -or $p.root_turn_id -eq $p.turn_id) -and
                         (!$p.turn_attribution.turn_trigger -or $p.turn_attribution.turn_trigger -in @('composer','user'))) {
-                        $active = @{ Id=$p.turn_id; Input=0L; Cached=0L; Output=0L; Seen=$false }
+                        if ($null -ne $total) { $hasBaseline = $true }
+                        $active = @{ Time=$time; Id=$p.turn_id; Input=0L; Cached=0L; Output=0L; Seen=$false }
                     }
                 }
                 'token_count' {
@@ -112,6 +129,7 @@ function Read-Metrics($file, [switch]$Full) {
                         $active.Input += [long]$last.input_tokens
                         $active.Cached += [long]$last.cached_input_tokens
                         $active.Output += [long]$last.output_tokens
+                        $active.Time = $time
                         $active.Seen = $true
                     }
                     $total = $next
@@ -131,7 +149,17 @@ function Read-Metrics($file, [switch]$Full) {
                 }
             }
         }
-        return @{ Round=$round; Quota=$quota; Rounds=$rounds }
+        $end = $stream.Position
+        if ($end) {
+            [void]$stream.Seek($end-1,[IO.SeekOrigin]::Begin)
+            if ($stream.ReadByte() -ne 10) { throw 'Incomplete JSONL line' }
+        }
+        # A large image/tool result can push the start of a turn outside the tail.
+        if (!$hasBaseline -or ($offset -and !$prior -and !$round)) {
+            $stream.Dispose()
+            return Read-Metrics $file -span ($span*2)
+        }
+        return @{ Round=$round; Quota=$quota; Rounds=$rounds; Active=$active; Total=$total; Offset=$end }
     } finally { $stream.Dispose() }
 }
 
@@ -151,7 +179,9 @@ if (Test-Path -LiteralPath $historyPath) {
 }
 
 function Add-TokenHistory($round) {
-    if (!$round.Id -or $history.ContainsKey($round.Id)) { return }
+    if (!$round.Id) { return }
+    $old = $history[$round.Id]
+    if ($old -and $old.Input -eq $round.Input -and $old.Output -eq $round.Output -and $old.Cached -eq $round.Cached) { return }
     $history[$round.Id] = [pscustomobject]@{
         Id = $round.Id
         Time = ([datetimeoffset]$round.Time).ToUniversalTime().ToString('o')
@@ -229,8 +259,8 @@ function Complete-TokenHistoryImport {
 }
 
 function Get-Metrics {
-    $round = $null
-    $quota = $null
+    $round = $quota = $null
+    $updates = [Collections.Generic.List[object]]::new()
     $files = @(Get-ChildItem -LiteralPath $sessions -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 24)
     $seen = @{}
@@ -238,23 +268,50 @@ function Get-Metrics {
         $key = $file.FullName
         $seen[$key] = $true
         $stamp = "$($file.Length):$($file.LastWriteTimeUtc.Ticks)"
-        if (!$cache.ContainsKey($key) -or $cache[$key].Stamp -ne $stamp) {
+        $old = $cache[$key]
+        if (!$old -or $old.Stamp -ne $stamp) {
             try {
-                $metrics = Read-Metrics $file
+                $prior = if ($old -and $file.Length -gt $old.Metrics.Offset) { $old.Metrics }
+                $metrics = Read-Metrics $file -prior $prior
+                foreach ($entry in $metrics.Rounds) { $updates.Add($entry) }
+                $metrics.Rounds = $null
                 $cache[$key] = @{ Stamp=$stamp; Metrics=$metrics }
-                if (!$Check -and !$PreviewPath) {
-                    foreach ($entry in $metrics.Rounds) { Add-TokenHistory $entry }
-                }
-            } catch { continue }
+            } catch { if (!$old) { continue } }
         }
         $metrics = $cache[$key].Metrics
-        if ($metrics.Round -and (!$round -or $metrics.Round.Time -gt $round.Time)) { $round = $metrics.Round }
+        foreach ($item in @($metrics.Round,$metrics.Active)) {
+            if (!$item -or ($item.ContainsKey('Seen') -and !$item.Seen)) { continue }
+            if (!$round -or $item.Time -gt $round.Time) { $round = $item }
+        }
         if ($metrics.Quota -and (!$quota -or $metrics.Quota.Time -gt $quota.Time)) { $quota = $metrics.Quota }
     }
     foreach ($key in @($cache.Keys)) {
         if (!$seen.ContainsKey($key)) { $cache.Remove($key) }
     }
-    return @{ Round=$round; Quota=$quota; Rounds=$rounds }
+    return @{ Round=$round; Quota=$quota; Rounds=$updates }
+}
+
+$live = @{ Worker=$null; Pending=$null }
+function Request-Metrics {
+    if (!$live.Worker) {
+        $live.Worker = [PowerShell]::Create()
+        [void]$live.Worker.AddScript({
+            param($sessions,$cache,$parser,$scan)
+            Set-Item Function:Read-Metrics ([scriptblock]::Create($parser))
+            Set-Item Function:Get-Metrics ([scriptblock]::Create($scan))
+            Get-Metrics
+        }).AddArgument($sessions).AddArgument($cache).AddArgument((Get-Command Read-Metrics).Definition).AddArgument((Get-Command Get-Metrics).Definition)
+    }
+    if ($live.Pending) {
+        if (!$live.Pending.IsCompleted) { return }
+        try {
+            foreach ($data in $live.Worker.EndInvoke($live.Pending)) {
+                foreach ($entry in $data.Rounds) { Add-TokenHistory $entry }
+                Update-Bubble $data
+            }
+        } finally { $live.Pending=$null }
+    }
+    $live.Pending = $live.Worker.BeginInvoke()
 }
 
 [Windows.Media.RenderOptions]::ProcessRenderMode = [Windows.Interop.RenderMode]::SoftwareOnly
@@ -372,7 +429,7 @@ $pet = @{ Zoom=100; Side='Free'; BubbleLeft=$false; Drag=$null; MenuOpen=$false;
 $dragon.Source = Import-Cutout 'dragon-front-v2.png' @(0.024,0.050,0.356,0.855)
 $front = $dragon.Source
 $pet.WingFrame = $front
-$cloud.Source = [Windows.Media.Imaging.BitmapImage]::new([uri](Join-Path $PSScriptRoot 'bubble-windows-lavender.png'))
+$cloud.Source = Read-PetBitmap 'bubble-windows-lavender.png'
 $totalLabel = $window.FindName('Total')
 $detail = $window.FindName('Detail')
 $fiveHourQuota = $window.FindName('FiveHourQuota')
@@ -518,7 +575,7 @@ function New-BlinkFrame($source, [double]$closedAmount) {
 }
 
 function Read-WingLayer([string]$name) {
-    $image = [Windows.Media.Imaging.BitmapImage]::new([uri](Join-Path $PSScriptRoot $name))
+    $image = Read-PetBitmap $name
     $image.Freeze()
     return $image
 }
@@ -896,11 +953,11 @@ function Update-QuotaRow($quota, [string]$name, $row, $label, $progress) {
     if ($resetTime) { $label.Text += ' · {0:MM-dd HH:mm} 重置' -f $resetTime }
 }
 
-function Update-Bubble {
-    $data = Get-Metrics
+function Update-Bubble($data) {
     if ($data.Round) {
         $r = $data.Round
-        $totalLabel.Text = 'Codex 上轮 · {0:N0} Token' -f ($r.Input+$r.Output)
+        $phase = if ($r.Seen) { '本轮' } else { '上轮' }
+        $totalLabel.Text = "Codex $phase · {0:N0} Token" -f ($r.Input+$r.Output)
         $detail.Text = '输入 {0:N0}（缓存 {1:N0}） · 输出 {2:N0}' -f $r.Input,$r.Cached,$r.Output
     } else {
         $totalLabel.Text = '等待 Codex 完成一轮'
@@ -934,7 +991,7 @@ $zoomSlider.Add_LostMouseCapture({
         Set-Zoom ([int]$zoomSlider.Value)
     }
 })
-$window.FindName('RefreshUsage').Add_Click({ Update-Bubble; Set-BubbleMenu $false })
+$window.FindName('RefreshUsage').Add_Click({ Request-Metrics; Set-BubbleMenu $false })
 $window.FindName('OpenUsage').Add_Click({ Start-Process 'https://chatgpt.com/#settings/usage' })
 $window.FindName('CloseMenu').Add_Click({ Set-BubbleMenu $false })
 $window.FindName('ClosePet').Add_Click({ $window.Close() })
@@ -943,7 +1000,7 @@ $zoomSlider.Value = $pet.Zoom
 $zoomValue.Text = '{0:0}%' -f $pet.Zoom
 Set-PetLayout $PreviewSide $false
 if ($PreviewMenu) { Set-BubbleMenu $true }
-Update-Bubble
+if ($Check -or $PreviewPath) { Update-Bubble (Get-Metrics) } else { Request-Metrics }
 if ($PreviewPath) {
     $content = $window.Content
     $size = [Windows.Size]::new($window.Width,$window.Height)
@@ -1170,9 +1227,13 @@ $window.Top = [Math]::Max($bounds.Top, $bounds.Bottom - $window.Height - 24)
 Set-PetLayout 'Free' $true
 $timer = [Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [timespan]::FromSeconds(5)
+$launcherProcess = if ($LauncherPid) { Get-Process -Id $LauncherPid -ErrorAction SilentlyContinue }
 $timer.Add_Tick({
+    if ($LauncherPid -and (!$launcherProcess -or $launcherProcess.HasExited)) {
+        $window.Close()
+        return
+    }
     Complete-TokenHistoryImport
-    Update-Bubble
     Save-TokenHistory
     if (!$pet.Idle -and !$pet.Drag -and !$pet.MenuOpen -and !$pet.PreventSleep -and $pet.Side -eq 'Free' -and
         ([datetime]::UtcNow-$pet.LastTouch).TotalMinutes -ge 2) {
@@ -1207,16 +1268,35 @@ $motionTimer.Add_Tick({
     }
 })
 $motionTimer.Start()
+$liveTimer = [Windows.Threading.DispatcherTimer]::new()
+$liveTimer.Interval = [timespan]::FromMilliseconds(500)
+$liveTimer.Add_Tick({ Request-Metrics })
+$liveTimer.Start()
 $window.Add_Closed({
+    if ($LauncherPid) {
+        try {
+            $signal = [Threading.EventWaitHandle]::OpenExisting("Local\DragonPetClosing-$LauncherPid")
+            try { [void]$signal.Set() } finally { $signal.Dispose() }
+        } catch [Threading.WaitHandleCannotBeOpenedException] {}
+    }
     $timer.Stop()
     $motionTimer.Stop()
-    Complete-TokenHistoryImport
-    Save-TokenHistory
-    $tray.Visible = $false
-    $tray.Dispose()
-    $trayMenu.Dispose()
-    $trayIcon.Dispose()
-    $app.Shutdown()
+    $liveTimer.Stop()
+    try {
+        Complete-TokenHistoryImport
+        Save-TokenHistory
+        if ($historyState.Worker) {
+            $historyState.Worker.Stop()
+            $historyState.Worker.Dispose()
+        }
+    } finally {
+        if ($live.Worker) { $live.Worker.Dispose() }
+        $tray.Visible = $false
+        $tray.Dispose()
+        $trayMenu.Dispose()
+        $trayIcon.Dispose()
+        $app.Shutdown()
+    }
 })
 $timer.Start()
 Start-TokenHistoryImport
