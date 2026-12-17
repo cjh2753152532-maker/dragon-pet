@@ -42,6 +42,25 @@ try {
     Write-Event @{type='task_complete';turn_id='second'}
     Assert-Scan 300 2
     if ($latest.Seen -or $latest.Cached -ne 210) {throw 'wrong phase or cache'}
+    Write-Event @{type='task_started';turn_id='third'}
+    Write-Usage 500
+    Write-Usage 500
+    Assert-Scan 100 2
+    Write-Event @{type='turn_aborted';turn_id='other'}
+    Write-Usage 600
+    Write-Event @{type='turn_aborted';turn_id='third'}
+    Write-Event @{type='task_complete';turn_id='third'}
+    Assert-Scan 200 3
+    if (!$latest.Aborted -or $records.third.Cached -ne 140) {throw 'aborted usage'}
+    Write-Event @{type='task_started';turn_id='empty'}
+    Write-Event @{type='turn_aborted'}
+    Assert-Scan 200 3
+    Write-Event @{type='task_started';turn_id='fourth'}
+    Write-Usage 700
+    Write-Event @{type='turn_aborted'}
+    Assert-Scan 100 4
+    $full=Read-Metrics (Get-Item $file) -Full
+    if ($full.Rounds.Count -ne 4 -or !$full.Round.Aborted -or $full.Round.Input -ne 90) {throw 'full import'}
 } finally {
     if ($live.Worker) {$live.Worker.Dispose()}
     if (Test-Path -LiteralPath $file) {Remove-Item -LiteralPath $file}

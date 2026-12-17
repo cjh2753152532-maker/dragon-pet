@@ -134,18 +134,18 @@ function Read-Metrics($file, [switch]$Full, $prior, [long]$span=524288) {
                     }
                     $total = $next
                 }
-                'task_complete' {
-                    if ($null -ne $active -and $active.Id -eq $p.turn_id) {
+                { $_ -in @('task_complete','turn_aborted') } {
+                    $aborted = $p.type -eq 'turn_aborted'
+                    if ($active -and ($active.Id -eq $p.turn_id -or ($aborted -and !$p.turn_id))) {
+                        # Only include usage already reported before the turn ended.
                         if ($active.Seen) {
-                            $round = @{ Id=$active.Id; Time=$time; Input=$active.Input; Cached=$active.Cached; Output=$active.Output }
+                            $round = @{ Id=$active.Id; Time=$time; Input=$active.Input; Cached=$active.Cached
+                                Output=$active.Output; Aborted=$aborted }
                             if (!$round.Id) { $round.Id = "$($file.Name):$($time.ToString('o'))" }
                             $rounds.Add($round)
                         }
                         $active = $null
                     }
-                }
-                'turn_aborted' {
-                    if (!$p.turn_id -or $active.Id -eq $p.turn_id) { $active = $null }
                 }
             }
         }
@@ -163,15 +163,27 @@ function Read-Metrics($file, [switch]$Full, $prior, [long]$span=524288) {
     } finally { $stream.Dispose() }
 }
 
-$historyPath = Join-Path $env:LOCALAPPDATA 'DragonDesktopPet/token-history.json'
+$historyPath = Join-Path $env:USERPROFILE '.dragon-pet/token-history.json'
 $history = @{}
 $historyFiles = @{}
 $historyState = @{ Dirty=$false; Version=0; Notice=''; Worker=$null; Pending=$null }
-if (Test-Path -LiteralPath $historyPath) {
+# Keep one per-user store outside virtualized AppData. Only import legacy
+# snapshots on first use. Ignore legacy file stamps to recover aborted turns.
+$existing = Test-Path -LiteralPath $historyPath
+$paths = if ($existing) { $historyPath } else {
+    Join-Path $env:LOCALAPPDATA 'DragonDesktopPet/token-history.json'
+    Join-Path $env:LOCALAPPDATA 'Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/DragonDesktopPet/token-history.json'
+}
+foreach ($source in $paths) {
+    if (!(Test-Path -LiteralPath $source)) { continue }
     try {
-        $saved = Get-Content -LiteralPath $historyPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($row in $saved.Records) { $history[$row.Id] = $row }
-        foreach ($file in $saved.Files) { $historyFiles[$file.Name] = $file.Stamp }
+        $saved = Get-Content -LiteralPath $source -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($row in $saved.Records) {
+            if ($row.Id -and !$history.ContainsKey($row.Id)) { $history[$row.Id] = $row }
+        }
+        if ($existing -and $saved.Schema -eq 2) {
+            foreach ($file in $saved.Files) { $historyFiles[$file.Name] = $file.Stamp }
+        } else { $historyState.Dirty = $true }
     } catch {
         $historyState.Notice = '无法读取原历史文件。'
         $historyState.ReadError = $true
@@ -188,6 +200,7 @@ function Add-TokenHistory($round) {
         Input = [long]$round.Input
         Cached = [long]$round.Cached
         Output = [long]$round.Output
+        Aborted = [bool]$round.Aborted
     }
     $historyState.Version++
     $historyState.Dirty = $true
@@ -199,7 +212,7 @@ function Save-TokenHistory {
     try {
         New-Item -ItemType Directory -Path (Split-Path $historyPath) -Force | Out-Null
         $files = foreach ($name in $historyFiles.Keys) { @{ Name=$name; Stamp=$historyFiles[$name] } }
-        $snapshot = @{ Records=@($history.Values); Files=@($files) }
+        $snapshot = @{ Schema=2; Records=@($history.Values); Files=@($files) }
         [IO.File]::WriteAllText($temp,($snapshot | ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
         if ([IO.File]::Exists($historyPath)) {
             [IO.File]::Replace($temp,$historyPath,[NullString]::Value)
@@ -230,7 +243,10 @@ function Start-TokenHistoryImport {
                 try {
                     $parsed = Read-Metrics $file -Full
                     $current = Get-Item -LiteralPath $file.FullName
-                    if ("$($current.Length):$($current.LastWriteTimeUtc.Ticks)" -ne $stamp) { continue }
+                    # Retain finished turns even when the current conversation grows during import.
+                    # Only mark a snapshot complete if it remained stable throughout the scan.
+                    if ($current.Length -lt $file.Length) { continue }
+                    if ("$($current.Length):$($current.LastWriteTimeUtc.Ticks)" -ne $stamp) { $stamp = $null }
                     [pscustomobject]@{ Name=$key; Stamp=$stamp; Rounds=$parsed.Rounds }
                 } catch {}
             }
@@ -245,7 +261,7 @@ function Complete-TokenHistoryImport {
     try {
         foreach ($item in $historyState.Worker.EndInvoke($historyState.Pending)) {
             foreach ($round in $item.Rounds) { Add-TokenHistory $round }
-            $historyFiles[$item.Name] = $item.Stamp
+            if ($item.Stamp) { $historyFiles[$item.Name] = $item.Stamp }
             $historyState.Dirty = $true
         }
         if (!$historyState.ReadError) { $historyState.Notice = '' }
@@ -956,7 +972,7 @@ function Update-QuotaRow($quota, [string]$name, $row, $label, $progress) {
 function Update-Bubble($data) {
     if ($data.Round) {
         $r = $data.Round
-        $phase = if ($r.Seen) { '本轮' } else { '上轮' }
+        $phase = if ($r.Seen) { '本轮' } elseif ($r.Aborted) { '已终止' } else { '上轮' }
         $totalLabel.Text = "Codex $phase · {0:N0} Token" -f ($r.Input+$r.Output)
         $detail.Text = '输入 {0:N0}（缓存 {1:N0}） · 输出 {2:N0}' -f $r.Input,$r.Cached,$r.Output
     } else {
@@ -1055,7 +1071,7 @@ $window.FindName('PreventSleep').Add_Unchecked({
 function Show-TokenHistory {
     [xml]$markup = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        Title="Token 历史" Width="650" Height="440" MinWidth="520" MinHeight="300"
+        Title="Token 历史" Width="760" Height="440" MinWidth="640" MinHeight="300"
         WindowStartupLocation="CenterOwner" FontFamily="Microsoft YaHei UI" Background="#FBF7FE">
   <DockPanel Margin="16">
     <TextBlock Name="Summary" DockPanel.Dock="Top" Margin="0,0,0,12" TextWrapping="Wrap"
@@ -1064,7 +1080,8 @@ function Show-TokenHistory {
               HeadersVisibility="Column" EnableRowVirtualization="True" Background="White"
               BorderBrush="#DCD1EA" AlternatingRowBackground="#FAF6FD">
       <DataGrid.Columns>
-        <DataGridTextColumn Header="完成时间（本地）" Binding="{Binding Time}" Width="1.8*"/>
+        <DataGridTextColumn Header="结束时间（本地）" Binding="{Binding Time}" Width="1.8*"/>
+        <DataGridTextColumn Header="状态" Binding="{Binding Status}" Width="66"/>
         <DataGridTextColumn Header="总 Token" Binding="{Binding Total, StringFormat=N0}" Width="*"/>
         <DataGridTextColumn Header="输入" Binding="{Binding Input, StringFormat=N0}" Width="*"/>
         <DataGridTextColumn Header="缓存输入" Binding="{Binding Cached, StringFormat=N0}" Width="*"/>
@@ -1090,6 +1107,7 @@ function Show-TokenHistory {
             $records.Values | Sort-Object Time -Descending | ForEach-Object {
                 [pscustomobject]@{
                     Time = ([datetimeoffset]$_.Time).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                    Status = if ($_.Aborted) { '已终止' } else { '已完成' }
                     Total = [long]$_.Input + [long]$_.Output
                     Input = [long]$_.Input
                     Cached = [long]$_.Cached
