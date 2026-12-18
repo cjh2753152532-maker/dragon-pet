@@ -122,10 +122,10 @@ public final class PetService extends Service {
         held = bitmap("held.png");
         peek = bitmap("peek.png");
         wind = bitmap("wind.png");
-        standingMotion = new PoseMotion(bitmap("motion-standing.png"), 32, 4100);
-        heldMotion = new PoseMotion(bitmap("motion-held.png"), 16, 2200);
-        sleepMotion = new PoseMotion(bitmap("motion-sleep.png"), 16, 3250);
-        peekMotion = new PoseMotion(bitmap("motion-peek.png"), 16, 3900);
+        standingMotion = new PoseMotion(bitmap("motion-standing.png"), 40, 4100);
+        heldMotion = new PoseMotion(bitmap("motion-held.png"), 24, 2200);
+        sleepMotion = new PoseMotion(bitmap("motion-sleep.png"), 32, 3250);
+        peekMotion = new PoseMotion(bitmap("motion-peek.png"), 32, 3900);
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -919,14 +919,14 @@ public final class PetService extends Service {
             float h = getHeight() * 0.94f;
             drawPose(canvas, base, h, 0.5f, animated ? standingMotion : null, time);
             RectF poseBounds = new RectF(target);
-            float angle = 3.6f * (float)Math.sin(age * Math.PI * 4);
+            float angle = animated ? (float)(4.1 * Math.sin(age * Math.PI * 4) + 0.7 * Math.sin(age * Math.PI * 8)) : 0;
             canvas.save();
             canvas.rotate(angle, poseBounds.left + poseBounds.width() * 0.373f,
                     poseBounds.top + poseBounds.height() * 0.619f);
             canvas.drawBitmap(leftWing, null, poseBounds, paint);
             canvas.restore();
             canvas.save();
-            float rightAngle = animated ? (float)(-3.6 * Math.sin(age * Math.PI * 4 + 0.17)) : 0;
+            float rightAngle = -angle;
             canvas.rotate(rightAngle, poseBounds.left + poseBounds.width() * 0.652f,
                     poseBounds.top + poseBounds.height() * 0.619f);
             canvas.drawBitmap(rightWing, null, poseBounds, paint);

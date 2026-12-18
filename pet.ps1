@@ -190,6 +190,9 @@ foreach ($source in $paths) {
     }
 }
 
+# A quota update or a background review must not erase the last user turn.
+$historyState.Latest = $history.Values | Sort-Object { [datetimeoffset]$_.Time } -Descending | Select-Object -First 1
+
 function Add-TokenHistory($round) {
     if (!$round.Id) { return }
     $old = $history[$round.Id]
@@ -201,6 +204,9 @@ function Add-TokenHistory($round) {
         Cached = [long]$round.Cached
         Output = [long]$round.Output
         Aborted = [bool]$round.Aborted
+    }
+    if (!$historyState.Latest -or [datetimeoffset]$round.Time -ge [datetimeoffset]$historyState.Latest.Time) {
+        $historyState.Latest = $history[$round.Id]
     }
     $historyState.Version++
     $historyState.Dirty = $true
@@ -278,16 +284,23 @@ function Get-Metrics {
     $round = $quota = $null
     $updates = [Collections.Generic.List[object]]::new()
     $files = @(Get-ChildItem -LiteralPath $sessions -Recurse -File -Filter 'rollout-*.jsonl' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 24)
+        Sort-Object LastWriteTimeUtc -Descending)
+    $cold = !$cache.Count
     $seen = @{}
     foreach ($file in $files) {
         $key = $file.FullName
         $seen[$key] = $true
         $stamp = "$($file.Length):$($file.LastWriteTimeUtc.Ticks)"
         $old = $cache[$key]
-        if (!$old -or $old.Stamp -ne $stamp) {
+        # Track every file, even if Windows has not updated its write time yet.
+        # On first load skip older content once both readings have been found.
+        if ($cold -and $round -and $quota) {
+            $cache[$key] = @{ Stamp=$stamp; Metrics=$null }
+            continue
+        }
+        if (!$old -or $old.Stamp -ne $stamp -or (!$old.Metrics -and (!$round -or !$quota))) {
             try {
-                $prior = if ($old -and $file.Length -gt $old.Metrics.Offset) { $old.Metrics }
+                $prior = if ($old.Metrics -and $file.Length -gt $old.Metrics.Offset) { $old.Metrics }
                 $metrics = Read-Metrics $file -prior $prior
                 foreach ($entry in $metrics.Rounds) { $updates.Add($entry) }
                 $metrics.Rounds = $null
@@ -610,10 +623,10 @@ function Read-PoseFrames([string]$name, [int]$count) {
         $frame
     }
 }
-$standingFrames = @(Read-PoseFrames 'motion-standing.png' 32)
-$heldFrames = @(Read-PoseFrames 'motion-held.png' 16)
-$sleepFrames = @(Read-PoseFrames 'motion-sleep.png' 16)
-$peekFrames = @(Read-PoseFrames 'motion-peek.png' 16)
+$standingFrames = @(Read-PoseFrames 'motion-standing.png' 40)
+$heldFrames = @(Read-PoseFrames 'motion-held.png' 24)
+$sleepFrames = @(Read-PoseFrames 'motion-sleep.png' 32)
+$peekFrames = @(Read-PoseFrames 'motion-peek.png' 32)
 
 function Get-PoseFrameIndex([double]$seconds, [double]$period, [int]$count) {
     return [int][Math]::Floor(($seconds % $period)*$count/$period)
@@ -970,6 +983,10 @@ function Update-QuotaRow($quota, [string]$name, $row, $label, $progress) {
 }
 
 function Update-Bubble($data) {
+    $lastSaved = $historyState.Latest
+    if ($lastSaved -and (!$data.Round -or [datetimeoffset]$lastSaved.Time -gt [datetimeoffset]$data.Round.Time)) {
+        $data.Round = $lastSaved
+    }
     if ($data.Round) {
         $r = $data.Round
         $phase = if ($r.Seen) { '本轮' } elseif ($r.Aborted) { '已终止' } else { '上轮' }
@@ -1277,8 +1294,8 @@ $motionTimer.Add_Tick({
         $index = Get-PoseFrameIndex $seconds 4.1 $standingFrames.Count
         if (!$composedStandingFrames.ContainsKey($index)) {
             $phase = $index*2*[Math]::PI/$standingFrames.Count
-            $leftAngle = 3.6*[Math]::Sin($phase*2)
-            $rightAngle = -3.6*[Math]::Sin($phase*2+0.17)
+            $leftAngle = 4.1*[Math]::Sin($phase*2)+0.7*[Math]::Sin($phase*4)
+            $rightAngle = -$leftAngle
             $composedStandingFrames[$index] = New-WingFrame $leftAngle $standingFrames[$index] $rightAngle
         }
         $pet.WingFrame = $composedStandingFrames[$index]

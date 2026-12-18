@@ -61,7 +61,26 @@ try {
     Assert-Scan 100 4
     $full=Read-Metrics (Get-Item $file) -Full
     if ($full.Rounds.Count -ne 4 -or !$full.Round.Aborted -or $full.Round.Input -ne 90) {throw 'full import'}
+    # A busy interval with only review activity used to push real usage out.
+    foreach ($i in 1..40) {
+        $review=Join-Path $sessions "rollout-review-$i.jsonl"
+        $event=@{timestamp=[datetimeoffset]::UtcNow.ToString('o');type='event_msg';payload=@{type='task_started';turn_id="review-$i";turn_attribution=@{turn_trigger='guardian_review'}}}
+        [IO.File]::WriteAllText($review,($event|ConvertTo-Json -Depth 6 -Compress)+"`n")
+        [IO.File]::SetLastWriteTimeUtc($review,[datetime]::UtcNow.AddMinutes(1))
+    }
+    $cache=@{}
+    $scan=Get-Metrics
+    if ($scan.Round.Id -ne 'fourth') {throw 'background logs hid the latest user turn'}
+    Write-Event @{type='task_started';turn_id='fifth'}
+    Write-Usage 800
+    $scan=Get-Metrics
+    if ($scan.Round.Id -ne 'fifth' -or $scan.Round.Input -ne 90) {throw 'missed live turn outside newest 24'}
+    'OK user turn visible behind 40 newer background files'
 } finally {
+    foreach ($i in 1..40) {
+        $review=Join-Path $sessions "rollout-review-$i.jsonl"
+        if (Test-Path -LiteralPath $review) {Remove-Item -LiteralPath $review}
+    }
     if ($live.Worker) {$live.Worker.Dispose()}
     if (Test-Path -LiteralPath $file) {Remove-Item -LiteralPath $file}
     Remove-Item -LiteralPath $sessions
