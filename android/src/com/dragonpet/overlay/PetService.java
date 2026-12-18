@@ -82,7 +82,7 @@ public final class PetService extends Service {
     private Dialog fadingMenu;
     private ValueAnimator menuClosing;
     private WindowManager.LayoutParams petParams;
-    private Bitmap base, leftWing, rightWing, sleep, held, peek, wind;
+    private Bitmap base, sleep, held, peek, wind;
     private PoseMotion standingMotion, heldMotion, sleepMotion, peekMotion;
     private float density;
     private int zoom;
@@ -116,8 +116,6 @@ public final class PetService extends Service {
         prefs.registerOnSharedPreferenceChangeListener(settingsListener);
         warmFavoriteApps();
         base = bitmap("standing-hair-base.png");
-        leftWing = bitmap("standing-wing-left.png");
-        rightWing = bitmap("standing-wing-right.png");
         sleep = bitmap("sleep.png");
         held = bitmap("held.png");
         peek = bitmap("peek.png");
@@ -915,22 +913,8 @@ public final class PetService extends Service {
         }
 
         private void drawStanding(Canvas canvas, long time, boolean animated) {
-            float age = (time % 4100) / 4100f;
-            float h = getHeight() * 0.94f;
-            drawPose(canvas, base, h, 0.5f, animated ? standingMotion : null, time);
-            RectF poseBounds = new RectF(target);
-            float angle = animated ? (float)(4.1 * Math.sin(age * Math.PI * 4) + 0.7 * Math.sin(age * Math.PI * 8)) : 0;
-            canvas.save();
-            canvas.rotate(angle, poseBounds.left + poseBounds.width() * 0.373f,
-                    poseBounds.top + poseBounds.height() * 0.619f);
-            canvas.drawBitmap(leftWing, null, poseBounds, paint);
-            canvas.restore();
-            canvas.save();
-            float rightAngle = -angle;
-            canvas.rotate(rightAngle, poseBounds.left + poseBounds.width() * 0.652f,
-                    poseBounds.top + poseBounds.height() * 0.619f);
-            canvas.drawBitmap(rightWing, null, poseBounds, paint);
-            canvas.restore();
+            // Use the same baked wing and hair motion as the desktop build.
+            drawPose(canvas, base, getHeight() * 0.94f, 0.5f, standingMotion, animated ? time : 0L);
         }
 
         private float dockEase(long age, int start, int end) {

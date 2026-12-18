@@ -455,9 +455,6 @@ $zoomSlider = $window.FindName('ZoomSlider')
 $zoomValue = $window.FindName('ZoomValue')
 $peek = Import-Cutout 'peek-reference.png' @(0.211,0,0.571,1) -GreenScreen
 $pet = @{ Zoom=100; Side='Free'; BubbleLeft=$false; Drag=$null; MenuOpen=$false; Idle=$false; Held=$false; LastTouch=[datetime]::UtcNow; LagClock=[datetime]::MinValue; LastMouseX=0; AdjustingZoom=$false; PreventSleep=$false; WingFrame=$null; PoseChanged=[datetime]::UtcNow }
-$dragon.Source = Import-Cutout 'dragon-front-v2.png' @(0.024,0.050,0.356,0.855)
-$front = $dragon.Source
-$pet.WingFrame = $front
 $cloud.Source = Read-PetBitmap 'bubble-windows-lavender.png'
 $totalLabel = $window.FindName('Total')
 $detail = $window.FindName('Detail')
@@ -567,53 +564,19 @@ $poseScaleY = [Windows.Media.ScaleTransform]::ScaleYProperty
 $poseScaleX = [Windows.Media.ScaleTransform]::ScaleXProperty
 $poseAngle = [Windows.Media.RotateTransform]::AngleProperty
 
-function New-BlinkFrame($source, [double]$closedAmount) {
-    $width = $source.PixelWidth
-    $height = $source.PixelHeight
-    $stride = 4*$width
-    $original = [byte[]]::new($stride*$height)
-    $source.CopyPixels($original,$stride,0)
-    $pixels = [byte[]]$original.Clone()
-    # The centers and radii are measured on the front-facing drawing.
-    foreach ($eye in @(@(0.389,0.404),@(0.620,0.398))) {
-        $centerX = $eye[0]*$width
-        $centerY = $eye[1]*$height
-        $radiusX = 0.082*$width
-        $radiusY = 0.035*$height
-        for ($x=[int]($centerX-$radiusX); $x -le [int]($centerX+$radiusX); $x++) {
-            $falloff = [Math]::Max(0,1-[Math]::Pow(($x-$centerX)/$radiusX,4))
-            $compression = 1-$closedAmount*$falloff
-            for ($y=[int]($centerY-$radiusY); $y -le [int]($centerY+$radiusY); $y++) {
-                $distance = ($y-$centerY)/$radiusY
-                $mapped = $distance/($compression+(1-$compression)*[Math]::Abs($distance))
-                $sampleY = $centerY+$radiusY*$mapped
-                $fromY = [int][Math]::Floor($sampleY)
-                $weight = $sampleY-$fromY
-                $from = 4*($fromY*$width+$x)
-                $to = 4*($y*$width+$x)
-                for ($channel=0; $channel -lt 4; $channel++) {
-                    $pixels[$to+$channel] = [byte]((1-$weight)*$original[$from+$channel]+$weight*$original[$from+$stride+$channel])
-                }
-            }
-        }
-    }
-    $frame = [Windows.Media.Imaging.BitmapSource]::Create(
-        $width,$height,96,96,[Windows.Media.PixelFormats]::Bgra32,$null,$pixels,$stride)
-    $frame.Freeze()
-    return $frame
+function New-BlinkFrame($source,[int]$frameIndex) {
+    # Patch only the eyes so a tap cannot reset the moving tips and wings.
+    $area = [Windows.Int32Rect]::new(99,155,132,34)
+    $pose = [Windows.Media.Imaging.WriteableBitmap]::new($source)
+    $stride = $area.Width*4
+    $pixels = [byte[]]::new($area.Height*$stride)
+    $standingFrames[$frameIndex].CopyPixels($area,$pixels,$stride,0)
+    $pose.WritePixels($area,$pixels,$stride,0)
+    $pose.Freeze()
+    return $pose
 }
-
-function Read-WingLayer([string]$name) {
-    $image = Read-PetBitmap $name
-    $image.Freeze()
-    return $image
-}
-$wingBase = Read-WingLayer 'standing-hair-base.png'
-$leftWing = Read-WingLayer 'standing-wing-left.png'
-$rightWing = Read-WingLayer 'standing-wing-right.png'
-
 function Read-PoseFrames([string]$name, [int]$count) {
-    $atlas = Read-WingLayer $name
+    $atlas = Read-PetBitmap $name
     $width = [int]($atlas.PixelWidth / 8)
     $height = [int]($atlas.PixelHeight / [Math]::Ceiling($count / 8.0))
     for ($i=0; $i -lt $count; $i++) {
@@ -632,34 +595,15 @@ function Get-PoseFrameIndex([double]$seconds, [double]$period, [int]$count) {
     return [int][Math]::Floor(($seconds % $period)*$count/$period)
 }
 
-function New-WingFrame([double]$angle, $bodyFrame = $wingBase, [double]$rightAngle = (-$angle)) {
-    $width = $wingBase.PixelWidth
-    $height = $wingBase.PixelHeight
-    $bounds = [Windows.Rect]::new(0,0,$width,$height)
-    $visual = [Windows.Media.DrawingVisual]::new()
-    $paint = $visual.RenderOpen()
-    $paint.DrawImage($bodyFrame,$bounds)
-    $paint.PushTransform([Windows.Media.RotateTransform]::new($angle,0.373*$width,0.619*$height))
-    $paint.DrawImage($leftWing,$bounds)
-    $paint.Pop()
-    $paint.PushTransform([Windows.Media.RotateTransform]::new($rightAngle,0.652*$width,0.619*$height))
-    $paint.DrawImage($rightWing,$bounds)
-    $paint.Pop()
-    $paint.Close()
-    $image = [Windows.Media.Imaging.RenderTargetBitmap]::new(
-        $width,$height,96,96,[Windows.Media.PixelFormats]::Pbgra32)
-    $image.Render($visual)
-    $frame = [Windows.Media.Imaging.FormatConvertedBitmap]::new(
-        $image,[Windows.Media.PixelFormats]::Bgra32,$null,0)
-    $frame.Freeze()
-    return $frame
-}
+$front = $standingFrames[0]
+$dragon.Source = $front
+$pet.WingFrame = $front
 function Start-StandingBlink {
     if ($pet.Side -ne 'Free' -or $pet.Idle -or $pet.Drag -or !$window.IsVisible -or
         ![Windows.SystemParameters]::ClientAreaAnimation) { return }
     $pose = $pet.WingFrame
-    $blinkHalf = New-BlinkFrame $pose 0.53
-    $blinkClosed = New-BlinkFrame $pose 0.95
+    $blinkHalf = New-BlinkFrame $pose 31
+    $blinkClosed = New-BlinkFrame $pose 32
     $blink = [Windows.Media.Animation.ObjectAnimationUsingKeyFrames]::new()
     $blink.FillBehavior = 'Stop'
     foreach ($frame in @(@(0,$pet.WingFrame),@(45,$blinkHalf),@(85,$blinkClosed),
@@ -1275,7 +1219,7 @@ $timer.Add_Tick({
         Enter-PetSleep
     }
 })
-$composedStandingFrames = @{}
+
 $motionClock = [Diagnostics.Stopwatch]::StartNew()
 $motionTimer = [Windows.Threading.DispatcherTimer]::new()
 $motionTimer.Interval = [timespan]::FromMilliseconds(72)
@@ -1292,13 +1236,7 @@ $motionTimer.Add_Tick({
         }
     } elseif (!$pet.Drag) {
         $index = Get-PoseFrameIndex $seconds 4.1 $standingFrames.Count
-        if (!$composedStandingFrames.ContainsKey($index)) {
-            $phase = $index*2*[Math]::PI/$standingFrames.Count
-            $leftAngle = 4.1*[Math]::Sin($phase*2)+0.7*[Math]::Sin($phase*4)
-            $rightAngle = -$leftAngle
-            $composedStandingFrames[$index] = New-WingFrame $leftAngle $standingFrames[$index] $rightAngle
-        }
-        $pet.WingFrame = $composedStandingFrames[$index]
+        $pet.WingFrame = $standingFrames[$index]
         $dragon.Source = $pet.WingFrame
     }
 })
